@@ -18,6 +18,10 @@
     padding: 30px;
     max-width: 500px;
     width: 90%;
+    /* The video upload form can outgrow a laptop screen. */
+    max-height: calc(100vh - 40px);
+    overflow-y: auto;
+    box-sizing: border-box;
     box-shadow: 0 4px 20px rgba(0, 0, 0, 0.5);
 }
 
@@ -194,4 +198,68 @@ select.modal-input {
     height: 100%;
     background-color: #458588; /* Gruvbox Blue */
     transition: width 0.2s ease;
+}
+
+/* A video's size against the gallery's limit, and the copies on offer */
+.modal-video-size {
+    margin: 0 0 15px 0;
+}
+
+.modal-video-facts {
+    color: #ebdbb2;
+    margin: 0 0 6px 0;
+    font-variant-numeric: tabular-nums;
+}
+
+.modal-video-limit {
+    margin-bottom: 10px;
+}
+
+.modal-video-limit.is-over {
+    color: #fabd2f; /* Gruvbox Yellow */
+}
+
+.modal-size-options {
+    display: grid;
+    gap: 6px;
+    margin: 0 0 10px 0;
+}
+
+.modal-size-option {
+    display: grid;
+    grid-template-columns: auto auto 1fr;
+    align-items: baseline;
+    gap: 8px;
+    padding: 6px 10px;
+    border: 1px solid #504945; /* Gruvbox Dark2 */
+    border-radius: 4px;
+    color: #ebdbb2;
+    cursor: pointer;
+}
+
+.modal-size-option:has(input:checked) {
+    border-color: #458588; /* Gruvbox Blue */
+}
+
+.modal-size-option:has(input:disabled) {
+    cursor: not-allowed;
+    opacity: 0.6;
+}
+
+.modal-size-name {
+    font-weight: bold;
+}
+
+.modal-size-detail {
+    color: #a89984;
+    font-size: 0.85rem;
+    font-variant-numeric: tabular-nums;
+}
+
+.modal-size-option.is-over .modal-size-detail {
+    color: #fabd2f;
+}
+
+.modal-video-size .modal-hint {
+    margin-bottom: 0;
 }

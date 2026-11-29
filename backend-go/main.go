@@ -556,6 +556,7 @@ func main() {
 	}
 
 	loadGalleryConfig()
+	loadFFmpeg()
 
 	// No CORS wrapper: the agent endpoint is for local MCP clients, not pages.
 	http.HandleFunc("/mcp", mcpHTTPHandler)
@@ -582,6 +583,7 @@ func main() {
 	http.HandleFunc("/api/gallery-config", corsHandler(galleryConfigHandler))
 	http.HandleFunc("/api/gallery-albums", corsHandler(galleryAlbumsHandler))
 	http.HandleFunc("/api/gallery-upload", corsHandler(galleryUploadHandler))
+	http.HandleFunc("/api/video-info", corsHandler(videoInfoHandler))
 	http.HandleFunc("/photos/", corsHandler(servePhotoHandler))
 	http.HandleFunc("/thumbnail/", corsHandler(serveThumbnailHandler))
 
@@ -1990,12 +1992,40 @@ type galleryProgress struct {
 	stopped  bool
 }
 
-func newGalleryProgress(w http.ResponseWriter, total int64) *galleryProgress {
+func newGalleryProgress(w http.ResponseWriter) *galleryProgress {
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	flusher, _ := w.(http.Flusher)
-	return &galleryProgress{enc: json.NewEncoder(w), flusher: flusher, total: total}
+	return &galleryProgress{enc: json.NewEncoder(w), flusher: flusher}
+}
+
+// begin says the upload of total bytes is starting. It is only known once a
+// smaller copy, if one was asked for, has been made.
+func (p *galleryProgress) begin(total int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.total = total
+	p.last = time.Time{}
+	if !p.stopped {
+		p.writeLocked(map[string]interface{}{"type": "start", "total": total})
+	}
+}
+
+// transcoding reports how far ffmpeg has got making the smaller copy, in
+// seconds of the clip, at most every galleryProgressInterval.
+func (p *galleryProgress) transcoding(size string, done, total float64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stopped {
+		return
+	}
+	now := time.Now()
+	if done < total && now.Sub(p.last) < galleryProgressInterval {
+		return
+	}
+	p.last = now
+	p.writeLocked(map[string]interface{}{"type": "transcoding", "size": size, "done": done, "duration": total})
 }
 
 func (p *galleryProgress) writeLocked(event map[string]interface{}) {
@@ -2216,6 +2246,10 @@ func galleryUploadHandler(w http.ResponseWriter, r *http.Request) {
 		// Poster is the frame of a video the browser grabbed to stand for it
 		// in the gallery, as a data URL. Ignored for a photo.
 		Poster string `json:"poster"`
+		// Resolution names one of the smaller copies /api/video-info offered
+		// (such as "1080p"), to upload instead of the clip itself. Empty
+		// sends the clip as it is.
+		Resolution string `json:"resolution"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, galleryRequestLimit)
 	if err := json.NewDecoder(r.Body).Decode(&data); err != nil {
@@ -2249,13 +2283,23 @@ func galleryUploadHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if data.Resolution != "" {
+		switch {
+		case !file.video:
+			writeJSONError(w, http.StatusBadRequest, "Only a video can be sent as a smaller copy")
+			return
+		case !transcodeAvailable():
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("A smaller copy needs ffmpeg (%s)", transcodeNote))
+			return
+		}
+	}
 
 	// From the first streamed line on the status is fixed at 200, so a
 	// failure becomes an error event rather than a status code.
 	var progress *galleryProgress
 	var onRead func(int64)
 	if strings.Contains(r.Header.Get("Accept"), "application/x-ndjson") {
-		progress = newGalleryProgress(w, file.size)
+		progress = newGalleryProgress(w)
 		onRead = progress.read
 	}
 	fail := func(status int, message string) {
@@ -2266,6 +2310,28 @@ func galleryUploadHandler(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, status, message)
 	}
 
+	// A smaller copy is made first, into a temporary file that goes up in
+	// place of the clip and is removed afterwards. It runs on the browser's
+	// request, so cancelling the upload stops ffmpeg too.
+	if data.Resolution != "" {
+		var onTranscode func(done, total float64)
+		if progress != nil {
+			onTranscode = func(done, total float64) { progress.transcoding(data.Resolution, done, total) }
+		}
+		copied, cleanup, err := smallerCopy(r.Context(), photoPath, data.Filename, data.Resolution, onTranscode)
+		if err != nil {
+			if r.Context().Err() != nil {
+				log.Printf("Gallery upload of %s cancelled while making the %s copy", data.Filename, data.Resolution)
+				return
+			}
+			log.Printf("Gallery upload: could not make a %s copy of %s: %v", data.Resolution, data.Filename, err)
+			fail(http.StatusInternalServerError, fmt.Sprintf("Could not make the %s copy: %v", data.Resolution, err))
+			return
+		}
+		defer cleanup()
+		file = copied
+	}
+
 	body, contentType, length, err := galleryBody(file, poster, data.Title, data.Tags, data.Album, onRead)
 	if err != nil {
 		log.Printf("Gallery upload: failed to build request body: %v", err)
@@ -2273,7 +2339,7 @@ func galleryUploadHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if progress != nil {
-		progress.send(map[string]interface{}{"type": "start", "total": file.size})
+		progress.begin(file.size)
 	}
 
 	// The upload rides on the browser's request, so closing the tab or

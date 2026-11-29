@@ -229,6 +229,13 @@ function App() {
     // and reports its progress as it goes, since a clip can take minutes.
     const [galleryPoster, setGalleryPoster] = useState(null);
     const [galleryProgress, setGalleryProgress] = useState(null);
+    // What the backend says about a clip being uploaded (its size, the
+    // smaller copies ffmpeg can make, the gallery's limit), null while it is
+    // being read, and what the player knows of it in case the backend cannot
+    // say.
+    const [galleryVideoInfo, setGalleryVideoInfo] = useState(null);
+    const [galleryPlayerInfo, setGalleryPlayerInfo] = useState(null);
+    const galleryVideoInfoFor = useRef(null);
     const galleryAbortRef = useRef(null);
     // Adjustments the backend has applied, keyed by filename. Photos listed
     // here have a pristine copy in the session's unedited/ folder.
@@ -926,9 +933,25 @@ function App() {
     // now, from the player on screen, so the frame the user paused on is the
     // one the gallery shows.
     const openGalleryUpload = (filename) => {
-        setGalleryPoster(isVideo(filename) ? captureVideoFrame(findViewerVideo(filename)) : null);
+        const video = isVideo(filename);
+        const player = video ? findViewerVideo(filename) : null;
+        setGalleryPoster(video ? captureVideoFrame(player) : null);
+        setGalleryPlayerInfo(player && player.readyState >= 1 && player.videoWidth
+            ? { width: player.videoWidth, height: player.videoHeight, duration: player.duration }
+            : null);
         setGalleryProgress(null);
+        setGalleryVideoInfo(null);
+        galleryVideoInfoFor.current = video ? filename : null;
         setGalleryUploadPhoto(filename);
+        if (!video) return;
+        const params = new URLSearchParams({ directory: currentDirectory, filename });
+        fetch(`${API_URL}/api/video-info?${params}`)
+            .then(res => res.json())
+            .catch(() => ({}))
+            .then(data => {
+                // A slow answer for a clip the form has moved on from is dropped.
+                if (galleryVideoInfoFor.current === filename) setGalleryVideoInfo(data || {});
+            });
     };
 
     const cancelGalleryUpload = () => {
@@ -939,7 +962,7 @@ function App() {
     // gallery password and does the actual upload, so only the file's identity
     // and what was typed into the modal are sent from here. The modal stays
     // open on failure so a rejected upload can be retried without retyping.
-    const handleGalleryUpload = async ({ title, tags, album }) => {
+    const handleGalleryUpload = async ({ title, tags, album, resolution }) => {
         const filename = galleryUploadPhoto;
         if (!filename) return;
         const video = isVideo(filename);
@@ -958,6 +981,7 @@ function App() {
 
         const body = { directory: currentDirectory, filename, title, tags, album };
         if (video && galleryPoster) body.poster = galleryPoster.dataUrl;
+        if (video && resolution) body.resolution = resolution;
         const controller = video ? new AbortController() : null;
         galleryAbortRef.current = controller;
         try {
@@ -975,7 +999,11 @@ function App() {
             if (video && response.ok && contentType.includes('ndjson')) {
                 let outcome = null;
                 await readNDJSON(response, (evt) => {
-                    if (evt.type === 'start') {
+                    if (evt.type === 'transcoding') {
+                        setGalleryProgress({ phase: 'transcoding', size: evt.size, done: evt.done, duration: evt.duration });
+                        const percent = evt.duration ? Math.round((evt.done / evt.duration) * 100) : 0;
+                        toast.update(toastId, { render: `Making a ${evt.size} copy of ${filename}... ${percent}%` });
+                    } else if (evt.type === 'start') {
                         setGalleryProgress({ sent: 0, total: evt.total, phase: 'sending' });
                     } else if (evt.type === 'progress') {
                         setGalleryProgress({ sent: evt.sent, total: evt.total, phase: 'sending' });
@@ -1519,6 +1547,8 @@ function App() {
                 isBusy={isUploadingToGallery}
                 isVideo={isVideo(galleryUploadPhoto)}
                 poster={galleryPoster}
+                videoInfo={galleryVideoInfo}
+                playerInfo={galleryPlayerInfo}
                 progress={galleryProgress}
                 onCancelUpload={isVideo(galleryUploadPhoto) ? cancelGalleryUpload : undefined}
             />
