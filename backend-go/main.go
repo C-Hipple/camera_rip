@@ -201,6 +201,10 @@ type photoMetadata struct {
 	// Orientation is the raw EXIF tag (1-8). The editor needs it to rotate
 	// pixels the way a browser would; the UI never displays it.
 	Orientation int `json:"-"`
+	// Taken is when the shutter fired, to the fraction of a second the camera
+	// records, read as UTC (see parseExifTime). Zero when the photo does not
+	// say. Scene grouping compares it between photos; the UI never shows it.
+	Taken time.Time `json:"-"`
 }
 
 // trimFloat formats v with at most one decimal place, dropping a trailing ".0"
@@ -253,6 +257,32 @@ func parseExifTIFF(data []byte) (photoMetadata, error) {
 		return bo.Uint32(data[off:]), bo.Uint32(data[off+4:]), true
 	}
 
+	// readASCII reads the ASCII value of the entry at e, up to its NUL. Four
+	// bytes or fewer are stored inline, where an offset would otherwise be.
+	readASCII := func(e int) string {
+		if bo.Uint16(data[e+2:]) != 2 { // ASCII
+			return ""
+		}
+		count := int(bo.Uint32(data[e+4:]))
+		off := e + 8
+		if count > 4 {
+			off = int(bo.Uint32(data[e+8:]))
+		}
+		if count <= 0 || off < 0 || off+count > len(data) {
+			return ""
+		}
+		value := data[off : off+count]
+		if i := bytes.IndexByte(value, 0); i >= 0 {
+			value = value[:i]
+		}
+		return strings.TrimSpace(string(value))
+	}
+
+	// Each of the three timestamps EXIF can carry has its own sub-second
+	// companion tag. The moment the shutter fired is wanted; the other two
+	// stand in for it when it is missing, and match it on a camera's own files.
+	var original, digitized, modified struct{ datetime, subsec string }
+
 	var exifIFDOff uint32
 	parseIFD := func(ifdOff uint32) {
 		if int(ifdOff)+2 > len(data) {
@@ -284,6 +314,18 @@ func parseExifTIFF(data []byte) (photoMetadata, error) {
 				if num, den, ok := readRational(e); ok && den > 0 && num > 0 {
 					meta.FocalLength = trimFloat(float64(num)/float64(den)) + "mm"
 				}
+			case 0x9003: // DateTimeOriginal
+				original.datetime = readASCII(e)
+			case 0x9291: // SubSecTimeOriginal
+				original.subsec = readASCII(e)
+			case 0x9004: // DateTimeDigitized
+				digitized.datetime = readASCII(e)
+			case 0x9292: // SubSecTimeDigitized
+				digitized.subsec = readASCII(e)
+			case 0x0132: // DateTime, in IFD0
+				modified.datetime = readASCII(e)
+			case 0x9290: // SubSecTime
+				modified.subsec = readASCII(e)
 			}
 		}
 	}
@@ -292,7 +334,38 @@ func parseExifTIFF(data []byte) (photoMetadata, error) {
 	if exifIFDOff != 0 {
 		parseIFD(exifIFDOff)
 	}
+	for _, stamp := range []struct{ datetime, subsec string }{original, digitized, modified} {
+		if taken, ok := parseExifTime(stamp.datetime, stamp.subsec); ok {
+			meta.Taken = taken
+			break
+		}
+	}
 	return meta, nil
+}
+
+// parseExifTime reads an EXIF timestamp ("2006:01:02 15:04:05") and the
+// digits of its sub-second tag, which are a decimal fraction: "45" is 0.45 s,
+// "045" is 0.045 s. EXIF times name no zone, so this is the camera's clock
+// read as UTC, which is all comparing two shots from one camera needs. The
+// all-zero and blank placeholders cameras write for an unset clock are
+// rejected.
+func parseExifTime(datetime, subsec string) (time.Time, bool) {
+	taken, err := time.Parse("2006:01:02 15:04:05", datetime)
+	if err != nil {
+		return time.Time{}, false
+	}
+	digits := 0
+	for digits < len(subsec) && digits < 9 && subsec[digits] >= '0' && subsec[digits] <= '9' {
+		digits++
+	}
+	if digits > 0 {
+		fraction, _ := strconv.Atoi(subsec[:digits])
+		for i := digits; i < 9; i++ {
+			fraction *= 10
+		}
+		taken = taken.Add(time.Duration(fraction))
+	}
+	return taken, true
 }
 
 // jpegExtractExifTIFF returns the TIFF payload of a JPEG's APP1 EXIF segment.
@@ -336,6 +409,14 @@ func extractPhotoMetadata(path string) (photoMetadata, error) {
 	if err != nil {
 		return photoMetadata{}, err
 	}
+	return parsePhotoMetadata(data, path)
+}
+
+// parsePhotoMetadata is extractPhotoMetadata on a file's bytes, which may be
+// only its first part: a JPEG's EXIF has to come before its image data, and a
+// CR3's CMT2 box sits a few KiB in. Anything a truncated TIFF points past its
+// end is skipped, not misread.
+func parsePhotoMetadata(data []byte, path string) (photoMetadata, error) {
 	if len(data) < 8 {
 		return photoMetadata{}, fmt.Errorf("file too small: %s", path)
 	}
@@ -489,6 +570,7 @@ func main() {
 	http.HandleFunc("/api/sd-space", corsHandler(sdSpaceHandler))
 	http.HandleFunc("/api/delete-photos", corsHandler(deletePhotosHandler))
 	http.HandleFunc("/api/detect-blur", corsHandler(detectBlurHandler))
+	http.HandleFunc("/api/scenes", corsHandler(scenesHandler))
 	http.HandleFunc("/api/rename-directory", corsHandler(renameDirectoryHandler))
 	http.HandleFunc("/api/photo-metadata", corsHandler(photoMetadataHandler))
 	http.HandleFunc("/api/edits", corsHandler(editsHandler))

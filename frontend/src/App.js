@@ -138,6 +138,38 @@ const readNDJSON = async (response, onEvent) => {
 // yield is visible without opening it.
 const formatDirectoryLabel = (dir) => `${dir.name} (${dir.selected_count} / ${dir.photo_count})`;
 
+// Photos in no scene look themselves up in this rather than a fresh Map.
+const NO_SCENES = new Map();
+
+// Where each photo stands in its scene, for the photos that share one: the
+// scene's members still in the session, in film strip order, the photo's
+// place among them, and a tone that alternates from one scene to the next so
+// two scenes side by side read apart. A scene whose other photos have all
+// been deleted from disk no longer counts as one.
+const buildSceneIndex = (scenes, photos) => {
+    const present = new Set(photos);
+    const index = new Map();
+    let shown = 0;
+    scenes.forEach((scene, id) => {
+        if (!Array.isArray(scene)) return;
+        const members = scene.filter(name => present.has(name));
+        if (members.length < 2) return;
+        const tone = shown++ % 2;
+        members.forEach((name, i) => index.set(name, { id, tone, members, position: i + 1 }));
+    });
+    return index;
+};
+
+// The photos the scene button acts on: the rest of the photo's scene, less
+// any the user has already chosen to keep.
+const othersInScene = (scene, photoName, selected, saved) =>
+    scene ? scene.members.filter(name => name !== photoName && !selected.has(name) && !saved.has(name)) : [];
+
+const describeScenePlace = (scene) => `${scene.position} of ${scene.members.length} in this scene`;
+
+const thumbnailTitle = (photoName, isEdited, scene) =>
+    `${photoName}${isEdited ? ' (edited)' : ''}${scene ? ` · ${scene.position} of ${scene.members.length} in its scene` : ''}`;
+
 function App() {
     const [directories, setDirectories] = useState([]);
     const [currentDirectory, setCurrentDirectory] = useState('');
@@ -196,6 +228,11 @@ function App() {
     // Editing rewrites a photo in place, so its URL needs a token the browser
     // has not cached yet. Keyed by filename, bumped on every edit and revert.
     const [photoVersions, setPhotoVersions] = useState({});
+    // The session's scenes as the backend groups them: runs of photos taken
+    // moments apart, such as the frames of one burst, each a list of names in
+    // film strip order. Photos in none of them share their moment with no
+    // other.
+    const [scenes, setScenes] = useState([]);
     // Progress of a running focus check, {checked, total}; null when idle.
     const [blurCheck, setBlurCheck] = useState(null);
     // Aborts the running focus check, if any.
@@ -507,6 +544,30 @@ function App() {
         fetchExportStatus();
     }, [currentDirectory, fetchExportStatus]);
 
+    // Ask which photos belong together once the session's photo list is in,
+    // and again whenever it changes: deleting photos from the middle of a run
+    // can leave a gap long enough to split it. The list empties as a session
+    // is switched, which drops the old session's scenes before the new
+    // session's photos can be matched against them, and the cancelled flag
+    // keeps a late reply from landing in the wrong session.
+    useEffect(() => {
+        if (!currentDirectory || photos.length === 0) {
+            setScenes(prev => (prev.length === 0 ? prev : []));
+            return;
+        }
+        let cancelled = false;
+        fetch(`${API_URL}/api/scenes?directory=${encodeURIComponent(currentDirectory)}`)
+            .then(res => res.json())
+            .then(data => {
+                if (!cancelled) setScenes(Array.isArray(data && data.scenes) ? data.scenes : []);
+            })
+            .catch(() => {
+                // Without scenes the film strip simply shows no brackets
+                if (!cancelled) setScenes([]);
+            });
+        return () => { cancelled = true; };
+    }, [currentDirectory, photos]);
+
     // Stash unsaved review state whenever it changes. Skipped until the
     // directory's photos have loaded so the pre-restore empty sets can't
     // overwrite a stash that hasn't been read back yet.
@@ -556,6 +617,26 @@ function App() {
             return newDeleted;
         });
     }, [savedPhotos]);
+
+    const sceneOf = React.useMemo(() => buildSceneIndex(scenes, photos), [scenes, photos]);
+
+    // Once the keeper of a scene is chosen, mark the rest of it for deletion:
+    // the same mark the d key sets, so nothing leaves the disk until Delete
+    // from Disk. Photos already selected or saved are choices of their own and
+    // stay as they are. With the rest already marked it takes the marks back
+    // off instead, the way d does for one photo.
+    const toggleSceneOthers = useCallback((photoName) => {
+        const scene = sceneOf.get(photoName);
+        if (!scene || !(selectedPhotos.has(photoName) || savedPhotos.has(photoName))) return;
+        const others = othersInScene(scene, photoName, selectedPhotos, savedPhotos);
+        if (others.length === 0) return;
+        const unmark = others.every(name => deletedPhotos.has(name));
+        setDeletedPhotos(prev => {
+            const next = new Set(prev);
+            others.forEach(name => (unmark ? next.delete(name) : next.add(name)));
+            return next;
+        });
+    }, [sceneOf, selectedPhotos, savedPhotos, deletedPhotos]);
 
     const handleSave = () => {
         const toastId = toast.loading("Saving...")
@@ -1021,6 +1102,8 @@ function App() {
                 handleSelection(currentPhotoName, false);
             } else if (e.key === 'd') {
                 handleDeletion(currentPhotoName, !deletedPhotos.has(currentPhotoName));
+            } else if (e.key === 'o') {
+                toggleSceneOthers(currentPhotoName);
             } else if (e.key === 'h') {
                 if (isFullscreen) return; // Pin-to-compare disabled in fullscreen
                 setCompareOriginal(false);
@@ -1063,7 +1146,7 @@ function App() {
         return () => {
             window.removeEventListener('keydown', handleKeyDown);
         };
-    }, [currentIndex, filteredPhotos, handleSelection, handleDeletion, navigate, pinnedPhoto, deletedPhotos, isFullscreen, editPhoto, edits, compareOriginal]);
+    }, [currentIndex, filteredPhotos, handleSelection, handleDeletion, toggleSceneOthers, navigate, pinnedPhoto, deletedPhotos, isFullscreen, editPhoto, edits, compareOriginal]);
 
     const currentPhotoName = filteredPhotos.length > 0 && currentIndex < filteredPhotos.length
         ? filteredPhotos[currentIndex]
@@ -1080,6 +1163,36 @@ function App() {
     // A photo counts as selected for upload whether the mark is still unsaved
     // or already written to the selected/ folder on disk.
     const canUploadToGallery = Boolean(galleryConfig.configured && currentPhotoName && (isSelected || isSaved));
+
+    // The scene the photo on screen belongs to, if it shares one, and what
+    // the scene button would do from here. The button only appears once the
+    // photo is chosen, selected or saved, since that choice is what makes the
+    // rest of the scene expendable.
+    const currentScene = currentPhotoName ? sceneOf.get(currentPhotoName) || null : null;
+    const canMarkSceneOthers = Boolean(currentScene) && (isSelected || isSaved);
+    const sceneOthers = othersInScene(currentScene, currentPhotoName, selectedPhotos, savedPhotos);
+    const sceneOthersMarked = sceneOthers.length > 0 && sceneOthers.every(name => deletedPhotos.has(name));
+    const sceneKeptCount = currentScene ? currentScene.members.length - 1 - sceneOthers.length : 0;
+    const sceneOthersLabel = `${sceneOthers.length} Other${sceneOthers.length === 1 ? '' : 's'}`;
+    const sceneOthersTitle = sceneOthers.length === 0
+        ? 'Every other photo in this scene is selected or saved, so there is nothing to mark'
+        : sceneOthersMarked
+            ? `Take the deletion mark off the other ${sceneOthers.length} photo${sceneOthers.length === 1 ? '' : 's'} in this scene (o)`
+            : `Mark the other ${sceneOthers.length} photo${sceneOthers.length === 1 ? '' : 's'} in this scene for deletion (o)${sceneKeptCount > 0 ? `. ${sceneKeptCount} more selected photo${sceneKeptCount === 1 ? ' is' : 's are'} kept.` : ''}`;
+    // The desktop bar and the fullscreen bar carry the same button.
+    const sceneOthersButton = canMarkSceneOthers && (
+        <button
+            onClick={() => toggleSceneOthers(currentPhotoName)}
+            disabled={sceneOthers.length === 0}
+            className={`scene-others-button scene-tone-${currentScene.tone} ${sceneOthersMarked ? 'marked' : ''}`}
+            title={sceneOthersTitle}>
+            {sceneOthers.length === 0
+                ? 'Mark Others from Scene for Deletion'
+                : sceneOthersMarked
+                    ? <>Unmark {sceneOthersLabel} from Scene<kbd aria-hidden="true">o</kbd></>
+                    : <>Mark {sceneOthersLabel} from Scene for Deletion<kbd aria-hidden="true">o</kbd></>}
+        </button>
+    );
 
     // Comparison only makes sense for the photo it was opened on, so moving to
     // another photo (or reverting this one) drops back to the single view.
@@ -1185,6 +1298,9 @@ function App() {
                             {isEdited && <span className="edited-badge">EDITED</span>}
                         </div>
                         <div className="fullscreen-position">{currentIndex + 1} / {filteredPhotos.length}</div>
+                        {currentScene && (
+                            <div className={`photo-scene-place scene-tone-${currentScene.tone}`}>{describeScenePlace(currentScene)}</div>
+                        )}
                         <div className={`status ${isSaved ? 'status-saved' : (isSelected ? 'status-selected' : (isDeleted ? 'status-deleted' : ''))}`}>
                             {isSaved ? 'SAVED' : (isSelected ? 'SELECTED' : (isDeleted ? 'MARKED FOR DELETION' : 'Not Selected'))}
                         </div>
@@ -1217,6 +1333,7 @@ function App() {
                                     ? <>Unmark Delete<kbd aria-hidden="true">d</kbd></>
                                     : <>Mark Delete<kbd aria-hidden="true">d</kbd></>}
                             </button>
+                            {sceneOthersButton}
                         </div>
                         <div className="control-group" role="group" aria-label="Photo tools">
                             <button
@@ -1582,6 +1699,7 @@ function App() {
                                         deletedPhotos={deletedPhotos}
                                         edits={edits}
                                         photoVersions={photoVersions}
+                                        sceneOf={sceneOf}
                                     />
                                 ) : (
                                     <div className="empty-filter-message">
@@ -1613,6 +1731,9 @@ function App() {
                                                     {isEdited && <span className="edited-badge">EDITED</span>}
                                                 </div>
                                                 <div className="photo-position-overlay">{currentIndex + 1} / {filteredPhotos.length}</div>
+                                                {currentScene && (
+                                                    <div className={`photo-scene-place scene-tone-${currentScene.tone}`}>{describeScenePlace(currentScene)}</div>
+                                                )}
                                                 {metadataParts.length > 0 && (
                                                     <div className="photo-metadata-overlay">{metadataParts.join(' · ')}</div>
                                                 )}
@@ -1716,6 +1837,7 @@ function App() {
                                             deletedPhotos={deletedPhotos}
                                             edits={edits}
                                             photoVersions={photoVersions}
+                                            sceneOf={sceneOf}
                                         />
                                     ) : (
                                         <div className="carousel-container">
@@ -1777,6 +1899,7 @@ function App() {
                                     ? <>Unmark Delete<kbd aria-hidden="true">d</kbd></>
                                     : <>Mark Delete<kbd aria-hidden="true">d</kbd></>}
                             </button>
+                            {sceneOthersButton}
                         </div>
                         <div className="control-group" role="group" aria-label="Photo tools">
                             <button
@@ -1868,6 +1991,11 @@ function App() {
                         compare side by side, and <kbd>Esc</kbd> leaves fullscreen or clears the
                         pinned and compared photos.
                     </p>
+                    <p>
+                        Photos shot moments apart, like the frames of a burst, share a bar under
+                        the film strip. Select the keeper and <kbd>o</kbd> marks the rest of its
+                        scene for deletion.
+                    </p>
                     {exportStatus.selected_count > 0 && (
                         <p className="export-status">
                             Export Status: {exportStatus.selected_count} selected JPEGs, {exportStatus.raw_count} raw files exported, {exportStatus.missing_count} missing
@@ -1910,6 +2038,18 @@ function App() {
                                 >
                                     Save ({selectedPhotos.size})
                                 </button>
+                                {canMarkSceneOthers && (
+                                    <button
+                                        className={`mobile-scene-button scene-tone-${currentScene.tone} ${sceneOthersMarked ? 'marked' : ''}`}
+                                        onClick={() => toggleSceneOthers(currentPhotoName)}
+                                        disabled={sceneOthers.length === 0}
+                                        title={sceneOthersTitle}
+                                    >
+                                        {sceneOthersMarked
+                                            ? `↺ Unmark ${sceneOthers.length} from scene`
+                                            : `🗑 Mark ${sceneOthers.length} other${sceneOthers.length === 1 ? '' : 's'} from scene`}
+                                    </button>
+                                )}
                                 {canUploadToGallery && (
                                     <button
                                         className="mobile-upload-button"
@@ -1978,7 +2118,7 @@ function App() {
 // Thumbnails in the film strip under the viewer.
 const CAROUSEL_SIZE = 7;
 
-function Carousel({ photos, currentIndex, setCurrentIndex, currentDirectory, selectedPhotos, savedPhotos, deletedPhotos, edits = {}, photoVersions = {} }) {
+function Carousel({ photos, currentIndex, setCurrentIndex, currentDirectory, selectedPhotos, savedPhotos, deletedPhotos, edits = {}, photoVersions = {}, sceneOf = NO_SCENES }) {
     const getCarouselPhotos = () => {
         const numPhotos = photos.length;
         if (numPhotos === 0) return [];
@@ -2000,6 +2140,15 @@ function Carousel({ photos, currentIndex, setCurrentIndex, currentDirectory, sel
 
     const carouselIndexes = getCarouselPhotos();
 
+    // Whether the photo at index i in the list shares a scene with the one
+    // after it. The last photo has nothing after it, so the bar breaks where
+    // the strip wraps around to the first.
+    const continuesNext = (i) => {
+        const scene = sceneOf.get(photos[i]);
+        const next = i + 1 < photos.length ? sceneOf.get(photos[i + 1]) : null;
+        return Boolean(scene && next && scene.id === next.id);
+    };
+
     return (
         <div className="carousel-container">
             {carouselIndexes.map((photoIndex, i) => {
@@ -2008,22 +2157,37 @@ function Carousel({ photos, currentIndex, setCurrentIndex, currentDirectory, sel
                 const isSaved = savedPhotos.has(photoName);
                 const isDeleted = deletedPhotos.has(photoName);
                 const isEdited = Boolean(edits[photoName]);
+                const scene = sceneOf.get(photoName);
+                // A bar's end is square where its scene carries on, whether
+                // into the next thumbnail, which it reaches across to, or past
+                // the edge of the strip, so a burst longer than the strip
+                // reads as cut off rather than over.
+                const sceneBar = [
+                    'carousel-scene-bar',
+                    scene ? `in-scene scene-tone-${scene.tone}` : '',
+                    photoIndex > 0 && continuesNext(photoIndex - 1) ? 'continues-prev' : '',
+                    continuesNext(photoIndex) ? 'continues-next' : '',
+                    continuesNext(photoIndex) && carouselIndexes[i + 1] === photoIndex + 1 ? 'joins-next' : '',
+                ].filter(Boolean).join(' ');
                 return (
-                    <div
-                        key={i}
-                        className={`carousel-thumbnail ${photoIndex === currentIndex ? 'active' : ''} ${isSaved ? 'saved' : (isDeleted ? 'deleted' : (isSelected ? 'selected' : ''))} ${isEdited ? 'edited' : ''}`}
-                        onClick={() => setCurrentIndex(photoIndex)}
-                        title={isEdited ? `${photoName} (edited)` : photoName}
-                    >
-                        {isVideo(photoName) ? (
-                            <div className="video-thumbnail" aria-label={`video-${photoName}`}>▶</div>
-                        ) : (
-                            <img
-                                src={thumbnailUrl(currentDirectory, photoName, photoVersions[photoName])}
-                                alt={`thumbnail-${photoName}`}
-                            />
-                        )}
-                        {isEdited && <span className="thumbnail-edited-badge" title="Edited">✎</span>}
+                    <div key={i} className="carousel-item">
+                        <div
+                            className={`carousel-thumbnail ${photoIndex === currentIndex ? 'active' : ''} ${isSaved ? 'saved' : (isDeleted ? 'deleted' : (isSelected ? 'selected' : ''))} ${isEdited ? 'edited' : ''}`}
+                            onClick={() => setCurrentIndex(photoIndex)}
+                            title={thumbnailTitle(photoName, isEdited, scene)}
+                        >
+                            {isVideo(photoName) ? (
+                                <div className="video-thumbnail" aria-label={`video-${photoName}`}>▶</div>
+                            ) : (
+                                <img
+                                    src={thumbnailUrl(currentDirectory, photoName, photoVersions[photoName])}
+                                    alt={`thumbnail-${photoName}`}
+                                />
+                            )}
+                            {isEdited && <span className="thumbnail-edited-badge" title="Edited">✎</span>}
+                        </div>
+                        {/* Every thumbnail keeps a bar, empty outside a scene, so the strip stays level */}
+                        <span className={sceneBar} aria-hidden="true" />
                     </div>
                 );
             })}
@@ -2031,7 +2195,7 @@ function Carousel({ photos, currentIndex, setCurrentIndex, currentDirectory, sel
     );
 }
 
-function ThumbnailGrid({ photos, currentIndex, setCurrentIndex, currentDirectory, selectedPhotos, savedPhotos, deletedPhotos, edits = {}, photoVersions = {} }) {
+function ThumbnailGrid({ photos, currentIndex, setCurrentIndex, currentDirectory, selectedPhotos, savedPhotos, deletedPhotos, edits = {}, photoVersions = {}, sceneOf = NO_SCENES }) {
     return (
         <div className="thumbnail-grid">
             {photos.map((photoName, index) => {
@@ -2039,12 +2203,13 @@ function ThumbnailGrid({ photos, currentIndex, setCurrentIndex, currentDirectory
                 const isSaved = savedPhotos.has(photoName);
                 const isDeleted = deletedPhotos.has(photoName);
                 const isEdited = Boolean(edits[photoName]);
+                const scene = sceneOf.get(photoName);
                 return (
                     <div
                         key={photoName}
                         className={`thumbnail-grid-item ${index === currentIndex ? 'active' : ''} ${isSaved ? 'saved' : (isDeleted ? 'deleted' : (isSelected ? 'selected' : ''))} ${isEdited ? 'edited' : ''}`}
                         onClick={() => setCurrentIndex(index)}
-                        title={isEdited ? `${photoName} (edited)` : photoName}
+                        title={thumbnailTitle(photoName, isEdited, scene)}
                     >
                         {isVideo(photoName) ? (
                             <div className="video-thumbnail" aria-label={`video-${photoName}`}>▶</div>
@@ -2056,6 +2221,11 @@ function ThumbnailGrid({ photos, currentIndex, setCurrentIndex, currentDirectory
                             />
                         )}
                         {isEdited && <span className="thumbnail-edited-badge" title="Edited">✎</span>}
+                        {scene && (
+                            <span className={`thumbnail-scene-badge scene-tone-${scene.tone}`} aria-hidden="true">
+                                {scene.position}/{scene.members.length}
+                            </span>
+                        )}
                         <div className="thumbnail-grid-label">{photoName}</div>
                     </div>
                 );

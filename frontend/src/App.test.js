@@ -34,7 +34,7 @@ const ndjsonResponse = (events) => {
   });
 };
 
-const mockApi = ({ photos = [], saved = [], gallery = null, albums = [], upload = null, edits = {}, editResult = null, directories = null, sdSpace = null, blurry = [] } = {}) => {
+const mockApi = ({ photos = [], saved = [], gallery = null, albums = [], upload = null, edits = {}, editResult = null, directories = null, sdSpace = null, blurry = [], scenes = [] } = {}) => {
   const jsonResponse = (data, ok = true) => Promise.resolve({ ok, json: () => Promise.resolve(data) });
   const sessions = directories || [{ name: 'session-1', photo_count: photos.length, selected_count: saved.length }];
   global.fetch = jest.fn((url, options) => {
@@ -47,6 +47,7 @@ const mockApi = ({ photos = [], saved = [], gallery = null, albums = [], upload 
         { type: 'done', checked: total, blurry, failed: [], scores: {}, threshold: 5.5 },
       ]);
     }
+    if (path.includes('/api/scenes')) return jsonResponse({ scenes, max_gap_seconds: 2 });
     if (path.includes('/api/directories')) return jsonResponse(sessions);
     if (path.includes('/api/photos?')) return jsonResponse(photos);
     if (path.includes('/api/selected-photos')) return jsonResponse(saved);
@@ -61,6 +62,12 @@ const mockApi = ({ photos = [], saved = [], gallery = null, albums = [], upload 
     return jsonResponse({});
   });
 };
+
+// Every test starts from an empty library rather than the network: a backend
+// left running on :5001 would otherwise answer, and its directory listing
+// prunes the stashed review state the next test sets up. Tests that need
+// photos call mockApi again with them.
+beforeEach(() => mockApi());
 
 // The body of the nth POST the app made to the given endpoint.
 const postedTo = (endpoint) => {
@@ -191,6 +198,162 @@ test('a film strip with more photos than slots shows seven around the current on
   const names = Array.from(container.querySelectorAll('.carousel-thumbnail img'))
     .map(img => img.getAttribute('src').match(/100_IMG_\d{4}\.JPG$/)[0]);
   expect(names).toEqual([photos[7], photos[8], photos[9], photos[0], photos[1], photos[2], photos[3]]);
+});
+
+// Five photos: a burst of three, then a pair.
+const burstSession = {
+  photos: ['100_IMG_0001.JPG', '100_IMG_0002.JPG', '100_IMG_0003.JPG', '100_IMG_0004.JPG', '100_IMG_0005.JPG'],
+  scenes: [
+    ['100_IMG_0001.JPG', '100_IMG_0002.JPG', '100_IMG_0003.JPG'],
+    ['100_IMG_0004.JPG', '100_IMG_0005.JPG'],
+  ],
+};
+
+// The film strip as text, each thumbnail by its photo number: "(" and ")"
+// are where a scene's bar starts and stops, and "-" is a bar reaching across
+// to the next thumbnail. A bar that runs off the edge of the strip has no
+// bracket on that side.
+const filmStrip = (container) => Array.from(container.querySelectorAll('.carousel-item')).map(item => {
+  const number = item.querySelector('img').getAttribute('alt').match(/(\d)\.JPG$/)[1];
+  const bar = item.querySelector('.carousel-scene-bar').classList;
+  if (!bar.contains('in-scene')) return number;
+  return `${bar.contains('continues-prev') ? '' : '('}${number}${bar.contains('continues-next') ? '' : ')'}${bar.contains('joins-next') ? '-' : ''}`;
+}).join(' ');
+
+const deletionCount = () => screen.getByRole('option', { name: /Marked for Deletion/ }).textContent;
+
+test('the film strip brackets each scene and the photo says where it stands in its own', async () => {
+  mockApi(burstSession);
+  const { container } = render(<App />);
+  await screen.findByRole('option', { name: /All Images \(5\)/i });
+  expect(global.fetch).toHaveBeenCalledWith(expect.stringContaining('/api/scenes?directory=session-1'));
+
+  // Five photos fit the strip, so each shows once, in order.
+  await waitFor(() => expect(filmStrip(container)).toBe('(1- 2- 3) (4- 5)'));
+  expect(await screen.findByText('1 of 3 in this scene')).toBeInTheDocument();
+  // Neighbouring scenes alternate colours
+  const tones = Array.from(container.querySelectorAll('.carousel-scene-bar')).map(bar => bar.className.match(/scene-tone-(\d)/)[1]);
+  expect(tones).toEqual(['0', '0', '0', '1', '1']);
+
+  fireEvent.keyDown(window, { key: 'k' });
+  fireEvent.keyDown(window, { key: 'k' });
+  fireEvent.keyDown(window, { key: 'k' });
+  expect(await screen.findByText('1 of 2 in this scene')).toBeInTheDocument();
+
+  // The grid has no room for a bracket that breaks at every row, so each
+  // photo carries its place in the scene instead.
+  fireEvent.click(screen.getByRole('button', { name: /Thumbnail View/i }));
+  const badges = Array.from(container.querySelectorAll('.thumbnail-scene-badge')).map(badge => badge.textContent);
+  expect(badges).toEqual(['1/3', '2/3', '3/3', '1/2', '2/2']);
+});
+
+test('a scene bar breaks where the strip wraps around and runs off its edges', async () => {
+  // Nine photos, more than the strip holds: a burst of three, a pair, two
+  // lone shots and a closing pair.
+  const photos = Array.from({ length: 9 }, (_, i) => `100_IMG_000${i + 1}.JPG`);
+  mockApi({ photos, scenes: [photos.slice(0, 3), photos.slice(3, 5), photos.slice(7, 9)] });
+  const { container } = render(<App />);
+  await screen.findByRole('option', { name: /All Images \(9\)/i });
+
+  // The strip is centred on photo 1 and wraps around: 7 8 9 | 1 2 3 4. The
+  // bars break where it wraps, even though 9 and 1 sit side by side, and the
+  // pair 4-5 runs off the right edge because it carries on out of sight.
+  await waitFor(() => expect(filmStrip(container)).toBe('7 (8- 9) (1- 2- 3) (4'));
+});
+
+test('photos in no scene get no bracket and no scene button', async () => {
+  mockApi({ photos: ['100_IMG_0001.JPG', '100_IMG_0002.JPG'], scenes: [] });
+  const { container } = render(<App />);
+  await screen.findByRole('option', { name: /All Images \(2\)/i });
+  fireEvent.keyDown(window, { key: 's' });
+  await screen.findByRole('button', { name: /Save 1 Selection/i });
+
+  expect(filmStrip(container)).toBe('1 2');
+  expect(screen.queryByText(/in this scene/)).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: /from Scene/ })).not.toBeInTheDocument();
+});
+
+test('once a photo is selected, the rest of its scene can be marked for deletion and unmarked again', async () => {
+  mockApi(burstSession);
+  render(<App />);
+  await screen.findByRole('option', { name: /All Images \(5\)/i });
+  await screen.findByText('1 of 3 in this scene');
+
+  // Nothing is chosen yet, so there is no keeper to condemn the rest for
+  expect(screen.queryByRole('button', { name: /from Scene/ })).not.toBeInTheDocument();
+  fireEvent.keyDown(window, { key: 'o' });
+  expect(deletionCount()).toBe('Marked for Deletion (0)');
+
+  // Keep two frames of the burst: 2, then 1
+  fireEvent.keyDown(window, { key: 'k' });
+  fireEvent.keyDown(window, { key: 's' });
+  await screen.findByRole('button', { name: /Save 1 Selection/i });
+  fireEvent.keyDown(window, { key: 'j' });
+  fireEvent.keyDown(window, { key: 's' });
+  await screen.findByRole('button', { name: /Save 2 Selections/i });
+
+  // Photo 2 was chosen too, so only photo 3 is left to mark
+  fireEvent.click(await screen.findByRole('button', { name: 'Mark 1 Other from Scene for Deletion' }));
+  await waitFor(() => expect(deletionCount()).toBe('Marked for Deletion (1)'));
+  expect(screen.getByRole('button', { name: /Save 2 Selections/i })).toBeInTheDocument();
+  // Stashed like any other mark; the next scene is untouched
+  await waitFor(() => expect(JSON.parse(localStorage.getItem('camera-rip.pending.session-1'))).toEqual({
+    selected: ['100_IMG_0002.JPG', '100_IMG_0001.JPG'],
+    deleted: ['100_IMG_0003.JPG'],
+  }));
+
+  // The same key takes the marks back off, and puts them on again
+  expect(screen.getByRole('button', { name: 'Unmark 1 Other from Scene' })).toBeInTheDocument();
+  fireEvent.keyDown(window, { key: 'o' });
+  await waitFor(() => expect(deletionCount()).toBe('Marked for Deletion (0)'));
+  fireEvent.keyDown(window, { key: 'o' });
+  await waitFor(() => expect(deletionCount()).toBe('Marked for Deletion (1)'));
+});
+
+test('a saved photo marks the rest of its scene the same way', async () => {
+  mockApi({ ...burstSession, saved: ['100_IMG_0002.JPG'] });
+  render(<App />);
+  await screen.findByRole('option', { name: /All Images \(5\)/i });
+  fireEvent.keyDown(window, { key: 'k' });
+
+  fireEvent.click(await screen.findByRole('button', { name: 'Mark 2 Others from Scene for Deletion' }));
+  await waitFor(() => expect(deletionCount()).toBe('Marked for Deletion (2)'));
+  await waitFor(() => expect(JSON.parse(localStorage.getItem('camera-rip.pending.session-1')).deleted)
+    .toEqual(['100_IMG_0001.JPG', '100_IMG_0003.JPG']));
+});
+
+test('the scene button says so when the rest of the scene is selected too', async () => {
+  mockApi({ photos: ['100_IMG_0001.JPG', '100_IMG_0002.JPG'], scenes: [['100_IMG_0001.JPG', '100_IMG_0002.JPG']] });
+  render(<App />);
+  await screen.findByText('1 of 2 in this scene');
+  fireEvent.keyDown(window, { key: 's' });
+  fireEvent.keyDown(window, { key: 'k' });
+  fireEvent.keyDown(window, { key: 's' });
+  await screen.findByRole('button', { name: /Save 2 Selections/i });
+
+  const button = screen.getByRole('button', { name: 'Mark Others from Scene for Deletion' });
+  expect(button).toBeDisabled();
+  expect(button).toHaveAttribute('title', expect.stringMatching(/nothing to mark/));
+});
+
+test('mobile: the selected panel marks the rest of the scene', async () => {
+  fakeMobileViewport();
+  mockApi(burstSession);
+  const { container } = render(<App />);
+  await screen.findByText('1 of 3 in this scene');
+
+  const photoArea = container.querySelector('.main-photo-area');
+  const tap = () => {
+    fireEvent.touchStart(photoArea, { touches: [{ clientX: 100, clientY: 100 }] });
+    fireEvent.touchEnd(photoArea, { changedTouches: [{ clientX: 100, clientY: 100 }] });
+  };
+  tap();
+  tap();
+
+  fireEvent.click(await screen.findByRole('button', { name: '🗑 Mark 2 others from scene' }));
+  await waitFor(() => expect(deletionCount()).toBe('Marked for Deletion (2)'));
+  fireEvent.click(screen.getByRole('button', { name: '↺ Unmark 2 from scene' }));
+  await waitFor(() => expect(deletionCount()).toBe('Marked for Deletion (0)'));
 });
 
 test('sidebar shows how full a connected SD card is', async () => {
