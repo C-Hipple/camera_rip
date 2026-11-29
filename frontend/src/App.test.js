@@ -177,15 +177,27 @@ test('Find Blurry leaves the view alone when every photo is in focus', async () 
   expect(screen.getByRole('option', { name: 'Marked for Deletion (0)' })).toBeInTheDocument();
 });
 
-test('a film strip longer than the photo list wraps around without a broken thumbnail', async () => {
+test('a film strip with fewer photos than slots shows each photo once', async () => {
   // Two photos is what a focus check that finds two missed shots leaves in
   // the deletion review.
   mockApi({ photos: ['100_IMG_0001.JPG', '100_IMG_0002.JPG'] });
   const { container } = render(<App />);
   await screen.findByRole('option', { name: /All Images \(2\)/i });
   const thumbs = Array.from(container.querySelectorAll('.carousel-thumbnail img'));
-  expect(thumbs).toHaveLength(7);
-  thumbs.forEach(img => expect(img.getAttribute('src')).toMatch(/100_IMG_000[12]\.JPG$/));
+  expect(thumbs.map(img => img.getAttribute('src').match(/100_IMG_000\d\.JPG$/)[0]))
+    .toEqual(['100_IMG_0001.JPG', '100_IMG_0002.JPG']);
+  expect(container.querySelector('.carousel-thumbnail.active img').getAttribute('src'))
+    .toMatch(/100_IMG_0001\.JPG$/);
+});
+
+test('a film strip with more photos than slots shows seven around the current one', async () => {
+  const photos = Array.from({ length: 10 }, (_, i) => `100_IMG_${String(i + 1).padStart(4, '0')}.JPG`);
+  mockApi({ photos });
+  const { container } = render(<App />);
+  await screen.findByRole('option', { name: /All Images \(10\)/i });
+  const names = Array.from(container.querySelectorAll('.carousel-thumbnail img'))
+    .map(img => img.getAttribute('src').match(/100_IMG_\d{4}\.JPG$/)[0]);
+  expect(names).toEqual([photos[7], photos[8], photos[9], photos[0], photos[1], photos[2], photos[3]]);
 });
 
 // Five photos: a burst of three, then a pair.
@@ -216,14 +228,12 @@ test('the film strip brackets each scene and the photo says where it stands in i
   await screen.findByRole('option', { name: /All Images \(5\)/i });
   expect(global.fetch).toHaveBeenCalledWith(expect.stringContaining('/api/scenes?directory=session-1'));
 
-  // The strip is centred on photo 1 and wraps around: 3 4 5 | 1 2 3 4. The
-  // bars break where it wraps, even though 5 and 1 sit side by side, and run
-  // off its edges where a scene carries on out of sight.
-  await waitFor(() => expect(filmStrip(container)).toBe('3) (4- 5) (1- 2- 3) (4'));
+  // Five photos fit the strip, so each shows once, in order.
+  await waitFor(() => expect(filmStrip(container)).toBe('(1- 2- 3) (4- 5)'));
   expect(await screen.findByText('1 of 3 in this scene')).toBeInTheDocument();
   // Neighbouring scenes alternate colours
   const tones = Array.from(container.querySelectorAll('.carousel-scene-bar')).map(bar => bar.className.match(/scene-tone-(\d)/)[1]);
-  expect(tones).toEqual(['0', '1', '1', '0', '0', '0', '1']);
+  expect(tones).toEqual(['0', '0', '0', '1', '1']);
 
   fireEvent.keyDown(window, { key: 'k' });
   fireEvent.keyDown(window, { key: 'k' });
@@ -237,6 +247,20 @@ test('the film strip brackets each scene and the photo says where it stands in i
   expect(badges).toEqual(['1/3', '2/3', '3/3', '1/2', '2/2']);
 });
 
+test('a scene bar breaks where the strip wraps around and runs off its edges', async () => {
+  // Nine photos, more than the strip holds: a burst of three, a pair, two
+  // lone shots and a closing pair.
+  const photos = Array.from({ length: 9 }, (_, i) => `100_IMG_000${i + 1}.JPG`);
+  mockApi({ photos, scenes: [photos.slice(0, 3), photos.slice(3, 5), photos.slice(7, 9)] });
+  const { container } = render(<App />);
+  await screen.findByRole('option', { name: /All Images \(9\)/i });
+
+  // The strip is centred on photo 1 and wraps around: 7 8 9 | 1 2 3 4. The
+  // bars break where it wraps, even though 9 and 1 sit side by side, and the
+  // pair 4-5 runs off the right edge because it carries on out of sight.
+  await waitFor(() => expect(filmStrip(container)).toBe('7 (8- 9) (1- 2- 3) (4'));
+});
+
 test('photos in no scene get no bracket and no scene button', async () => {
   mockApi({ photos: ['100_IMG_0001.JPG', '100_IMG_0002.JPG'], scenes: [] });
   const { container } = render(<App />);
@@ -244,7 +268,7 @@ test('photos in no scene get no bracket and no scene button', async () => {
   fireEvent.keyDown(window, { key: 's' });
   await screen.findByRole('button', { name: /Save 1 Selection/i });
 
-  expect(filmStrip(container)).toBe('2 1 2 1 2 1 2');
+  expect(filmStrip(container)).toBe('1 2');
   expect(screen.queryByText(/in this scene/)).not.toBeInTheDocument();
   expect(screen.queryByRole('button', { name: /from Scene/ })).not.toBeInTheDocument();
 });

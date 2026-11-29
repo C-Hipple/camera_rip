@@ -24,6 +24,8 @@ const formatBytes = (bytes) => {
 
 // Mirrors the backend's editable-format check: RAW files only carry an
 // embedded preview, so there is nothing meaningful to crop or expose.
+const isVideo = (filename) => /\.mp4$/i.test(filename || '');
+
 const isEditableImage = (filename) => /\.(jpe?g|png)$/i.test(filename || '');
 
 // Matches the backend's default new-import folder name (2006-01-02_15-04-05).
@@ -778,7 +780,7 @@ function App() {
     // it runs, and a photo selected in the meantime is kept.
     const handleFindBlurry = async () => {
         const directory = currentDirectory;
-        const candidates = photos.filter(name => !selectedPhotos.has(name) && !savedPhotos.has(name) && !deletedPhotos.has(name));
+        const candidates = photos.filter(name => !isVideo(name) && !selectedPhotos.has(name) && !savedPhotos.has(name) && !deletedPhotos.has(name));
         if (candidates.length === 0) {
             toast.info("Every photo here is already selected, saved or marked for deletion.");
             return;
@@ -2113,15 +2115,24 @@ function App() {
     );
 }
 
+// Thumbnails in the film strip under the viewer.
+const CAROUSEL_SIZE = 7;
+
 function Carousel({ photos, currentIndex, setCurrentIndex, currentDirectory, selectedPhotos, savedPhotos, deletedPhotos, edits = {}, photoVersions = {}, sceneOf = NO_SCENES }) {
     const getCarouselPhotos = () => {
         const numPhotos = photos.length;
         if (numPhotos === 0) return [];
 
+        // Fewer photos than the strip holds (a short deletion review, a
+        // handful of selections): show each one once, in order, rather
+        // than wrapping around and repeating them.
+        if (numPhotos < CAROUSEL_SIZE) {
+            return photos.map((_, index) => index);
+        }
+
         const indexes = [];
-        for (let i = -3; i <= 3; i++) {
-            // Wrap around the array, even when it is shorter than the strip
-            // (a deletion review of one or two photos).
+        const half = Math.floor(CAROUSEL_SIZE / 2);
+        for (let i = -half; i <= half; i++) {
             indexes.push((((currentIndex + i) % numPhotos) + numPhotos) % numPhotos);
         }
         return indexes;
@@ -2165,10 +2176,14 @@ function Carousel({ photos, currentIndex, setCurrentIndex, currentDirectory, sel
                             onClick={() => setCurrentIndex(photoIndex)}
                             title={thumbnailTitle(photoName, isEdited, scene)}
                         >
-                            <img
-                                src={thumbnailUrl(currentDirectory, photoName, photoVersions[photoName])}
-                                alt={`thumbnail-${photoName}`}
-                            />
+                            {isVideo(photoName) ? (
+                                <div className="video-thumbnail" aria-label={`video-${photoName}`}>▶</div>
+                            ) : (
+                                <img
+                                    src={thumbnailUrl(currentDirectory, photoName, photoVersions[photoName])}
+                                    alt={`thumbnail-${photoName}`}
+                                />
+                            )}
                             {isEdited && <span className="thumbnail-edited-badge" title="Edited">✎</span>}
                         </div>
                         {/* Every thumbnail keeps a bar, empty outside a scene, so the strip stays level */}
@@ -2196,11 +2211,15 @@ function ThumbnailGrid({ photos, currentIndex, setCurrentIndex, currentDirectory
                         onClick={() => setCurrentIndex(index)}
                         title={thumbnailTitle(photoName, isEdited, scene)}
                     >
-                        <img
-                            src={thumbnailUrl(currentDirectory, photoName, photoVersions[photoName])}
-                            alt={photoName}
-                            loading="lazy"
-                        />
+                        {isVideo(photoName) ? (
+                            <div className="video-thumbnail" aria-label={`video-${photoName}`}>▶</div>
+                        ) : (
+                            <img
+                                src={thumbnailUrl(currentDirectory, photoName, photoVersions[photoName])}
+                                alt={photoName}
+                                loading="lazy"
+                            />
+                        )}
                         {isEdited && <span className="thumbnail-edited-badge" title="Edited">✎</span>}
                         {scene && (
                             <span className={`thumbnail-scene-badge scene-tone-${scene.tone}`} aria-hidden="true">
