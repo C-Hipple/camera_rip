@@ -34,7 +34,7 @@ const ndjsonResponse = (events) => {
   });
 };
 
-const mockApi = ({ photos = [], saved = [], gallery = null, albums = [], upload = null, edits = {}, editResult = null, directories = null, sdSpace = null, blurry = [], scenes = [] } = {}) => {
+const mockApi = ({ photos = [], saved = [], gallery = null, albums = [], upload = null, edits = {}, editResult = null, directories = null, sdSpace = null, blurry = [], scenes = [], videoInfo = {} } = {}) => {
   const jsonResponse = (data, ok = true) => Promise.resolve({ ok, json: () => Promise.resolve(data) });
   const sessions = directories || [{ name: 'session-1', photo_count: photos.length, selected_count: saved.length }];
   global.fetch = jest.fn((url, options) => {
@@ -56,6 +56,7 @@ const mockApi = ({ photos = [], saved = [], gallery = null, albums = [], upload 
     if (path.includes('/api/gallery-config')) return jsonResponse(gallery || { configured: false, base_url: '' });
     if (path.includes('/api/gallery-albums')) return jsonResponse({ albums });
     if (path.includes('/api/gallery-upload')) return jsonResponse(upload || { status: 'uploaded', url: '' });
+    if (path.includes('/api/video-info')) return jsonResponse(videoInfo);
     if (path.includes('/api/edit-photo')) return jsonResponse(editResult || { status: 'edited', edit: { exposure: 0, black: 0 } });
     if (path.includes('/api/revert-photo')) return jsonResponse({ status: 'reverted' });
     if (path.includes('/api/edits')) return jsonResponse(edits);
@@ -656,6 +657,105 @@ test('a failed video upload keeps the form open with what was typed', async () =
   expect(postedTo('/api/gallery-upload').poster).toBeUndefined();
   expect(screen.getByText('Upload Video to Gallery')).toBeInTheDocument();
   expect(screen.getByLabelText(/Title/i).value).toBe('Heron');
+});
+
+const MB = 1 << 20;
+
+test('a clip over the gallery limit goes up as the smaller copy picked', async () => {
+  mockApi({
+    photos: ['100_MVI_0042.MP4'],
+    gallery: { configured: true, base_url: 'https://gallery.example' },
+    videoInfo: {
+      size: 450 * MB,
+      transcode_available: true,
+      transcode_note: '',
+      probe: { width: 3840, height: 2160, duration: 28.4, codec: 'hevc' },
+      options: [
+        { name: '1080p', label: '1080p', width: 1920, height: 1080, estimated_bytes: 22 * MB },
+        { name: '720p', label: '720p', width: 1280, height: 720, estimated_bytes: 11 * MB },
+      ],
+      gallery_max_bytes: 100 * MB,
+    },
+  });
+  mockVideoUpload([
+    { type: 'transcoding', size: '720p', done: 14.2, duration: 28.4 },
+    { type: 'transcoding', size: '720p', done: 28.4, duration: 28.4 },
+    { type: 'start', total: 11 * MB },
+    { type: 'progress', sent: 11 * MB, total: 11 * MB },
+    { type: 'processing' },
+    { type: 'done', status: 'uploaded', url: 'https://gallery.example/photo/7' },
+  ]);
+  render(<App />);
+  await screen.findByRole('option', { name: /All Images \(1\)/i });
+  fireEvent.keyDown(window, { key: 's' });
+  fireEvent.click(await screen.findByRole('button', { name: /Upload to Gallery/i }));
+
+  // What the clip is, against what the gallery takes
+  expect(await screen.findByText('450 MB · 3840×2160 · 0:28 · HEVC')).toBeInTheDocument();
+  expect(screen.getByText(/takes videos up to 100 MB, so this one needs a smaller copy/)).toBeInTheDocument();
+  // The original cannot go, so the largest copy that fits is picked for it
+  expect(screen.getByRole('radio', { name: /Original/ })).toBeDisabled();
+  expect(screen.getByRole('radio', { name: /1080p.*about 22 MB · 1920×1080/ })).toBeChecked();
+
+  fireEvent.click(screen.getByRole('radio', { name: /720p/ }));
+  fireEvent.click(screen.getByRole('button', { name: /^Upload$/i }));
+
+  await waitFor(() => expect(postedTo('/api/gallery-upload')).toMatchObject({
+    filename: '100_MVI_0042.MP4',
+    resolution: '720p',
+  }));
+  await waitFor(() => expect(screen.queryByText('Upload Video to Gallery')).not.toBeInTheDocument());
+});
+
+test('without ffmpeg a clip goes up as it is, and the form says how to get smaller copies', async () => {
+  mockApi({
+    photos: ['100_MVI_0042.MP4'],
+    gallery: { configured: true, base_url: 'https://gallery.example' },
+    videoInfo: {
+      size: 40 * MB,
+      transcode_available: false,
+      transcode_note: 'ffmpeg is not installed',
+      probe: null,
+      options: [],
+      gallery_max_bytes: 100 * MB,
+    },
+  });
+  mockVideoUpload([{ type: 'start', total: 40 * MB }, { type: 'done', status: 'uploaded', url: '' }]);
+  render(<App />);
+  await screen.findByRole('option', { name: /All Images \(1\)/i });
+  fireEvent.keyDown(window, { key: 's' });
+  fireEvent.click(await screen.findByRole('button', { name: /Upload to Gallery/i }));
+
+  expect(await screen.findByText(/install ffmpeg \(ffmpeg is not installed\)/)).toBeInTheDocument();
+  expect(screen.getByText('The gallery takes videos up to 100 MB.')).toBeInTheDocument();
+  expect(screen.getAllByRole('radio')).toHaveLength(1);
+  expect(screen.getByRole('radio', { name: /Original/ })).toBeChecked();
+
+  fireEvent.click(screen.getByRole('button', { name: /^Upload$/i }));
+  await waitFor(() => expect(postedTo('/api/gallery-upload')).not.toBeNull());
+  expect(postedTo('/api/gallery-upload').resolution).toBeUndefined();
+});
+
+test('a clip over the limit with no smaller copy to be had cannot be sent', async () => {
+  mockApi({
+    photos: ['100_MVI_0042.MP4'],
+    gallery: { configured: true, base_url: 'https://gallery.example' },
+    videoInfo: {
+      size: 450 * MB, transcode_available: false, transcode_note: 'ffmpeg is not installed',
+      probe: null, options: [], gallery_max_bytes: 100 * MB,
+    },
+  });
+  render(<App />);
+  await screen.findByRole('option', { name: /All Images \(1\)/i });
+  fireEvent.keyDown(window, { key: 's' });
+  fireEvent.click(await screen.findByRole('button', { name: /Upload to Gallery/i }));
+
+  expect(await screen.findByText(/so this one needs a smaller copy/)).toBeInTheDocument();
+  expect(screen.getByText(/install ffmpeg/)).toBeInTheDocument();
+  // Sending it would only end in the gallery's 413 after 450 MB had gone up
+  expect(screen.getByRole('button', { name: /^Upload$/i })).toBeDisabled();
+  fireEvent.keyDown(screen.getByLabelText(/Title/i), { key: 'Enter' });
+  expect(postedTo('/api/gallery-upload')).toBeNull();
 });
 
 test('gallery upload button stays hidden when the backend has no gallery configured', async () => {
