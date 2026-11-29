@@ -1631,3 +1631,141 @@
   /* Gruvbox Purple */
   font-weight: bold;
 }
+
+/* --- Scenes --- */
+/* Photos shot moments apart, like the frames of one burst, form a scene. Its
+   colour alternates between two tones from one scene to the next, so two
+   scenes side by side read apart; both stay clear of the status colours. */
+.scene-tone-0 {
+  --scene-color: #8ec07c;
+  /* Gruvbox Bright Aqua */
+}
+
+.scene-tone-1 {
+  --scene-color: #fe8019;
+  /* Gruvbox Bright Orange */
+}
+
+/* Each thumbnail in the film strip stands on a bar. The bars of a scene's
+   photos reach across the strip's gap to one another and join into a single
+   bracket; outside a scene the bar is empty, which keeps the strip level. */
+.carousel-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.carousel-scene-bar {
+  height: 4px;
+  border-radius: 2px;
+}
+
+.carousel-scene-bar.in-scene {
+  background-color: var(--scene-color);
+}
+
+.carousel-scene-bar.continues-prev {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+}
+
+.carousel-scene-bar.continues-next {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+/* Matches the gap of .carousel-container */
+.carousel-scene-bar.joins-next {
+  margin-right: -10px;
+}
+
+/* "2 of 5 in this scene" under the position of the photo on screen */
+.photo-scene-place {
+  font-size: 0.85rem;
+  font-family: monospace;
+  text-align: center;
+  color: var(--scene-color);
+  margin-top: 4px;
+}
+
+.fullscreen-info .photo-scene-place {
+  margin: 0 0 4px;
+}
+
+/* The grid wraps, so a bracket would break at every row end: each photo
+   carries its place in the scene instead. */
+.thumbnail-scene-badge {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  height: 16px;
+  padding: 0 4px;
+  line-height: 16px;
+  border-radius: 3px;
+  background-color: var(--scene-color);
+  color: #1d2021;
+  font-family: monospace;
+  font-size: 0.68rem;
+  font-weight: bold;
+  pointer-events: none;
+}
+
+/* Outlined in its scene's colour at rest, since it only marks; filled red once
+   the rest of the scene is marked, like Mark Delete on a marked photo. */
+.controls .scene-others-button,
+.fullscreen-controls .scene-others-button {
+  background-color: transparent;
+  border-color: var(--scene-color);
+  color: var(--scene-color);
+}
+
+.controls .scene-others-button:hover:not(:disabled),
+.fullscreen-controls .scene-others-button:hover:not(:disabled) {
+  background-color: #504945;
+  border-color: var(--scene-color);
+}
+
+.controls .scene-others-button.marked,
+.fullscreen-controls .scene-others-button.marked {
+  background-color: #fb4934;
+  /* Gruvbox Red */
+  border-color: #fb4934;
+  color: #282828;
+  font-weight: bold;
+}
+
+.controls .scene-others-button.marked:hover:not(:disabled),
+.fullscreen-controls .scene-others-button.marked:hover:not(:disabled) {
+  background-color: #cc241d;
+  /* Gruvbox Dark Red */
+  border-color: #cc241d;
+  color: #fbf1c7;
+}
+
+.mobile-scene-button {
+  background-color: transparent;
+  color: var(--scene-color);
+  border: 1px solid var(--scene-color);
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-weight: bold;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.mobile-scene-button.marked {
+  background-color: #fb4934;
+  border-color: #fb4934;
+  color: #282828;
+}
+
+.mobile-scene-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+@media (max-width: 768px) {
+  .photo-scene-place {
+    font-size: 0.72rem;
+  }
+}

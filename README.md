@@ -9,6 +9,7 @@ A web-based application for importing photos from your camera's SD card, reviewi
 - **Smart Selection**: Mark photos for export with visual feedback
 - **Pin & Compare**: Pin one photo to compare side-by-side with others
 - **Find Blurry Photos**: Scan a session for shots with nothing in focus and mark them for deletion, ready to review before anything is deleted
+- **Scenes**: Photos shot moments apart, like the frames of a burst, are bracketed together under the film strip; select the best one and one keypress marks the rest of the scene for deletion
 - **Non-Destructive Editing**: Crop and adjust exposure and black level; the untouched original is kept in an `unedited/` folder and can be restored or compared side-by-side at any time
 - **Batch Export**: Copy selected JPEGs to an export folder
 - **Raw File Export**: Copy corresponding raw files (Canon CR3, Olympus ORF) directly from SD card for selected photos
@@ -134,6 +135,26 @@ The frontend is embedded directly into the Go binary using Go's `embed` package.
 6. Click **Save N Selections** on the session row when done
 7. Selected JPEGs are copied to `~/Pictures/photos/[timestamp]/selected/`
 
+#### Keep the best of each burst
+
+Photos taken moments apart, such as the frames of one burst fired in continuous
+mode, are grouped into a **scene**. You still scroll through them one at a time,
+but the thumbnails of a scene stand on one shared bar under the film strip, in
+colours that alternate from one scene to the next, and the photo on screen says
+where it falls (e.g. *3 of 5 in this scene*). A bar that runs off the edge of the
+strip means the scene carries on out of sight. In the Thumbnail View each photo
+of a scene carries a `3/5` badge instead.
+
+Select the keeper, then press **`o`** (or click **Mark N Others from Scene for
+Deletion**) to mark every other photo in its scene for deletion. Photos you have
+selected or saved are left alone, so keeping two frames of a burst is just a
+matter of selecting both first. Press **`o`** again to take the marks back off.
+As with any mark, nothing is deleted until you press **Delete N from Disk**.
+
+For now scenes are decided by timing alone, from the capture time in each
+photo's EXIF: consecutive photos taken no more than a second apart belong
+together. A photo with no capture time in its EXIF is never grouped.
+
 #### Clear out the missed shots
 
 Click **Find Blurry** on the session row to check the focus of every photo you
@@ -249,6 +270,7 @@ edit an agent saved.
 - **`x`**: Unselect current photo
 - **`h`**: Pin/unpin current photo for comparison
 - **`d`**: Mark/unmark current photo for deletion
+- **`o`**: With the current photo selected, mark/unmark the rest of its scene for deletion
 - **`e`**: Edit current photo (crop, exposure, black level)
 - **`c`**: Compare an edited photo against its original
 - **`f`**: Toggle fullscreen
