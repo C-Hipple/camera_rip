@@ -1973,15 +1973,24 @@ function App() {
     );
 }
 
+// Thumbnails in the film strip under the viewer.
+const CAROUSEL_SIZE = 7;
+
 function Carousel({ photos, currentIndex, setCurrentIndex, currentDirectory, selectedPhotos, savedPhotos, deletedPhotos, edits = {}, photoVersions = {} }) {
     const getCarouselPhotos = () => {
         const numPhotos = photos.length;
         if (numPhotos === 0) return [];
 
+        // Fewer photos than the strip holds (a short deletion review, a
+        // handful of selections): show each one once, in order, rather
+        // than wrapping around and repeating them.
+        if (numPhotos < CAROUSEL_SIZE) {
+            return photos.map((_, index) => index);
+        }
+
         const indexes = [];
-        for (let i = -3; i <= 3; i++) {
-            // Wrap around the array, even when it is shorter than the strip
-            // (a deletion review of one or two photos).
+        const half = Math.floor(CAROUSEL_SIZE / 2);
+        for (let i = -half; i <= half; i++) {
             indexes.push((((currentIndex + i) % numPhotos) + numPhotos) % numPhotos);
         }
         return indexes;
