@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -321,6 +322,47 @@ func TestGroupScenes(t *testing.T) {
 	}
 }
 
+// The cadences sceneMaxGap was chosen from, measured on real shoots. Each
+// sequence is the gaps between consecutive photos in seconds; every photo of
+// it should land in one scene.
+func TestSceneMaxGapJoinsRealCadences(t *testing.T) {
+	tests := []struct {
+		name string
+		gaps []float64
+	}{
+		// Canon R10 continuous shooting
+		{"a burst", []float64{0.08, 0.07, 0.08, 0.06, 0.09, 0.08}},
+		// Holding a bird in the frame and pressing again between bursts
+		{"bursts on one subject", []float64{0.08, 0.07, 0.48, 0.08, 0.82, 0.08, 1.13, 0.08, 1.53, 0.09}},
+		// A family group photo at Christmas, one frame per press
+		{"a group photo shot frame by frame", []float64{1.90, 1.35, 1.69, 1.34, 1.51, 1.84, 1.45, 1.84, 1.75, 1.40, 1.15}},
+		// The moon and a hawk overhead, the same way
+		{"single frames of the sky", []float64{1.28, 0.94, 1.78, 0.94, 0.93, 1.87, 1.08, 1.20, 1.84, 1.10}},
+	}
+	base := mustTime(t, "2026-11-29 10:00:00")
+	for _, tt := range tests {
+		photos := []string{"0000"}
+		taken := map[string]time.Time{"0000": base}
+		at := base
+		for i, gap := range tt.gaps {
+			at = at.Add(time.Duration(gap * float64(time.Second)))
+			name := fmt.Sprintf("%04d", i+1)
+			photos = append(photos, name)
+			taken[name] = at
+		}
+		if got := groupScenes(photos, taken, sceneMaxGap); len(got) != 1 {
+			t.Errorf("%s: split into %d scenes at sceneMaxGap %v, want one: %v", tt.name, len(got), sceneMaxGap, got)
+		}
+	}
+
+	// Walking on to something new takes longer
+	photos := []string{"a", "b"}
+	taken := map[string]time.Time{"a": base, "b": base.Add(5 * time.Second)}
+	if got := groupScenes(photos, taken, sceneMaxGap); len(got) != 2 {
+		t.Errorf("photos 5 s apart grouped as %v, want two scenes", got)
+	}
+}
+
 func getScenes(t *testing.T, query string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest("GET", "/api/scenes"+query, nil)
@@ -340,13 +382,14 @@ func TestScenesHandler(t *testing.T) {
 		"100_IMG_0003.JPG": jpegTakenAt("2026:11:29 10:00:00", "24"),
 		// A lone shot five seconds later
 		"100_IMG_0004.JPG": jpegTakenAt("2026:11:29 10:00:05", "00"),
-		// Two quick presses of the shutter, 0.8 s apart
+		// A group photo shot as single frames, the shutter pressed again
+		// 1.6 s later
 		"100_IMG_0005.JPG": jpegTakenAt("2026:11:29 10:00:09", "50"),
-		"100_IMG_0006.JPG": jpegTakenAt("2026:11:29 10:00:10", "30"),
+		"100_IMG_0006.JPG": jpegTakenAt("2026:11:29 10:00:11", "10"),
 		// No EXIF at all, so it cannot share a scene, and the photo after it,
 		// though only 0.1 s after 0006, has no dated neighbour to join
 		"100_IMG_0007.PNG": []byte("\x89PNG\r\n\x1a\n"),
-		"100_IMG_0008.JPG": jpegTakenAt("2026:11:29 10:00:10", "40"),
+		"100_IMG_0008.JPG": jpegTakenAt("2026:11:29 10:00:11", "20"),
 	} {
 		writeTestFile(t, dir, name)
 		if err := os.WriteFile(filepath.Join(dir, name), data, 0644); err != nil {
@@ -380,8 +423,8 @@ func TestScenesHandler(t *testing.T) {
 	if !reflect.DeepEqual(got.Scenes, want) {
 		t.Errorf("scenes = %v, want %v", got.Scenes, want)
 	}
-	if got.MaxGapSeconds != 1 {
-		t.Errorf("max_gap_seconds = %v, want 1", got.MaxGapSeconds)
+	if got.MaxGapSeconds != 2 {
+		t.Errorf("max_gap_seconds = %v, want 2", got.MaxGapSeconds)
 	}
 }
 

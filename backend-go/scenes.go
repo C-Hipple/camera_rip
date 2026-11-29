@@ -30,14 +30,21 @@ import (
 )
 
 const (
-	// The longest pause between two consecutive photos of one scene. A burst
-	// runs at 5 to 15 frames a second, and still at a few a second once the
-	// camera's buffer has filled and it is waiting on the card, so its frames
-	// are a fraction of a second apart. A longer pause is the shutter being
-	// let go and pressed again, which is where a new moment starts. Cameras
-	// that record no fraction of a second stamp a burst's frames with the same
-	// or the next whole second, which this still joins.
-	sceneMaxGap = time.Second
+	// The longest pause between two consecutive photos of one scene. The
+	// frames of one burst are a fraction of a second apart: 0.05 to 0.1 s on
+	// a Canon R10, and across 29,000 photos no burst ever slowed to wait on
+	// the card (not one gap fell between 0.12 and 0.2 s). But letting go of
+	// the shutter does not end a scene. Pressed again on the same bird or
+	// the same group, it fires 0.2 to 2 s later, and a group
+	// photo or the moon is often shot as single frames 1.2 to 1.9 s apart, so
+	// a one-second limit left those as a row of lone shots. Checked by eye on
+	// real shoots, pauses up to 2 s were almost always the same subject and
+	// framing, and from 3 s about half were a new moment. Two seconds groups
+	// what goes together without chaining a session together: across those
+	// photos the longest scene it built spanned 20 s. Cameras that record no
+	// fraction of a second stamp a burst's frames with the same or the next
+	// whole second, which this still joins.
+	sceneMaxGap = 2 * time.Second
 
 	// How much of each photo is read for the time it was taken. A JPEG's EXIF
 	// block comes before its image data and is at most 64 KiB, and a CR3
@@ -157,7 +164,7 @@ func sessionScenes(ctx context.Context, dir string) ([][]string, error) {
 // scenesHandler answers GET /api/scenes?directory=... with the session's
 // scenes of two photos or more, each listed in film strip order:
 //
-//	{"scenes": [["100_IMG_0001.JPG", "100_IMG_0002.JPG"], ...], "max_gap_seconds": 1}
+//	{"scenes": [["100_IMG_0001.JPG", "100_IMG_0002.JPG"], ...], "max_gap_seconds": 2}
 //
 // A photo that is in none of them shares its moment with no other.
 func scenesHandler(w http.ResponseWriter, r *http.Request) {

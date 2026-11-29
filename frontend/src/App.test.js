@@ -47,7 +47,7 @@ const mockApi = ({ photos = [], saved = [], gallery = null, albums = [], upload 
         { type: 'done', checked: total, blurry, failed: [], scores: {}, threshold: 5.5 },
       ]);
     }
-    if (path.includes('/api/scenes')) return jsonResponse({ scenes, max_gap_seconds: 1 });
+    if (path.includes('/api/scenes')) return jsonResponse({ scenes, max_gap_seconds: 2 });
     if (path.includes('/api/directories')) return jsonResponse(sessions);
     if (path.includes('/api/photos?')) return jsonResponse(photos);
     if (path.includes('/api/selected-photos')) return jsonResponse(saved);

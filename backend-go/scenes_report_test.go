@@ -21,9 +21,12 @@ import (
 // Each row is tab separated: the scene's number, the photo's place in it, the
 // time it was taken, the gap since the photo listed before it, and the file.
 // A blank line separates scenes. After them come the gaps between consecutive
-// photos as a histogram, where a burst's frames and the pauses between bursts
-// show up as two separate humps with the right max gap somewhere between, and
-// a sweep of how each max gap would group the session.
+// photos as a histogram and a sweep of how each max gap would group the
+// session. A burst's frames show as a tight hump under a tenth of a second,
+// but the histogram cannot place the threshold on its own: the pauses after a
+// burst run on smoothly from 0.2 s, pressing the shutter again on the same
+// subject and moving on to a new one mixed together throughout. Judge a max
+// gap by opening the photos either side of the gaps it would join or split.
 func TestSceneReport(t *testing.T) {
 	dir := os.Getenv("SCENE_REPORT_DIR")
 	if dir == "" {

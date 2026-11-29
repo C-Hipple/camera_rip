@@ -152,8 +152,10 @@ matter of selecting both first. Press **`o`** again to take the marks back off.
 As with any mark, nothing is deleted until you press **Delete N from Disk**.
 
 For now scenes are decided by timing alone, from the capture time in each
-photo's EXIF: consecutive photos taken no more than a second apart belong
-together. A photo with no capture time in its EXIF is never grouped.
+photo's EXIF: consecutive photos taken no more than two seconds apart belong
+together. That joins the bursts you fire at one subject, and a group photo shot
+one frame at a time, while walking on to something new takes longer. A photo
+with no capture time in its EXIF is never grouped.
 
 #### Clear out the missed shots
 
