@@ -165,6 +165,11 @@ const buildSceneIndex = (scenes, photos) => {
 const othersInScene = (scene, photoName, selected, saved) =>
     scene ? scene.members.filter(name => name !== photoName && !selected.has(name) && !saved.has(name)) : [];
 
+// The photos the whole-scene mark acts on: every photo in the scene the user
+// has not chosen to keep. A scene with a keeper in it keeps that keeper.
+const unchosenInScene = (scene, selected, saved) =>
+    scene ? scene.members.filter(name => !selected.has(name) && !saved.has(name)) : [];
+
 const describeScenePlace = (scene) => `${scene.position} of ${scene.members.length} in this scene`;
 
 const thumbnailTitle = (photoName, isEdited, scene) =>
@@ -638,6 +643,26 @@ function App() {
         });
     }, [sceneOf, selectedPhotos, savedPhotos, deletedPhotos]);
 
+    // Shift+D: nothing in this scene is worth keeping, so mark all of it for
+    // deletion. Selected and saved photos are left alone, as o leaves them.
+    // With the whole scene already marked it takes the marks back off. A photo
+    // in no scene is a scene of one, so D then does what d does.
+    const toggleWholeScene = useCallback((photoName) => {
+        const scene = sceneOf.get(photoName);
+        if (!scene) {
+            handleDeletion(photoName, !deletedPhotos.has(photoName));
+            return;
+        }
+        const members = unchosenInScene(scene, selectedPhotos, savedPhotos);
+        if (members.length === 0) return;
+        const unmark = members.every(name => deletedPhotos.has(name));
+        setDeletedPhotos(prev => {
+            const next = new Set(prev);
+            members.forEach(name => (unmark ? next.delete(name) : next.add(name)));
+            return next;
+        });
+    }, [sceneOf, selectedPhotos, savedPhotos, deletedPhotos, handleDeletion]);
+
     const handleSave = () => {
         const toastId = toast.loading("Saving...")
         const allFilesToSave = Array.from(new Set([...selectedPhotos, ...savedPhotos]));
@@ -1100,6 +1125,8 @@ function App() {
                 handleSelection(currentPhotoName, true);
             } else if (e.key === 'x') {
                 handleSelection(currentPhotoName, false);
+            } else if (e.key === 'D' || (e.key === 'd' && e.shiftKey)) {
+                toggleWholeScene(currentPhotoName);
             } else if (e.key === 'd') {
                 handleDeletion(currentPhotoName, !deletedPhotos.has(currentPhotoName));
             } else if (e.key === 'o') {
@@ -1146,7 +1173,7 @@ function App() {
         return () => {
             window.removeEventListener('keydown', handleKeyDown);
         };
-    }, [currentIndex, filteredPhotos, handleSelection, handleDeletion, toggleSceneOthers, navigate, pinnedPhoto, deletedPhotos, isFullscreen, editPhoto, edits, compareOriginal]);
+    }, [currentIndex, filteredPhotos, handleSelection, handleDeletion, toggleSceneOthers, toggleWholeScene, navigate, pinnedPhoto, deletedPhotos, isFullscreen, editPhoto, edits, compareOriginal]);
 
     const currentPhotoName = filteredPhotos.length > 0 && currentIndex < filteredPhotos.length
         ? filteredPhotos[currentIndex]
@@ -1179,7 +1206,27 @@ function App() {
         : sceneOthersMarked
             ? `Take the deletion mark off the other ${sceneOthers.length} photo${sceneOthers.length === 1 ? '' : 's'} in this scene (o)`
             : `Mark the other ${sceneOthers.length} photo${sceneOthers.length === 1 ? '' : 's'} in this scene for deletion (o)${sceneKeptCount > 0 ? `. ${sceneKeptCount} more selected photo${sceneKeptCount === 1 ? ' is' : 's are'} kept.` : ''}`;
-    // The desktop bar and the fullscreen bar carry the same button.
+    // Before a keeper is chosen the scene button marks the whole scene (D)
+    // instead; once one is, it marks the others (o). Both keys work either way.
+    const wholeScene = unchosenInScene(currentScene, selectedPhotos, savedPhotos);
+    const wholeSceneMarked = wholeScene.length > 0 && wholeScene.every(name => deletedPhotos.has(name));
+    // "13/14" when a selected or saved photo in the scene will be kept.
+    const wholeSceneCount = currentScene && wholeScene.length < currentScene.members.length
+        ? `${wholeScene.length}/${currentScene.members.length}`
+        : `${wholeScene.length}`;
+    const wholeSceneButton = Boolean(currentScene) && !canMarkSceneOthers && wholeScene.length > 0 && (
+        <button
+            onClick={() => toggleWholeScene(currentPhotoName)}
+            className={`scene-others-button scene-tone-${currentScene.tone} ${wholeSceneMarked ? 'marked' : ''}`}
+            title={wholeSceneMarked
+                ? `Take the deletion mark off ${wholeScene.length} of the ${currentScene.members.length} photos in this scene (Shift+D)`
+                : `Mark ${wholeScene.length} of the ${currentScene.members.length} photos in this scene for deletion (Shift+D)${wholeScene.length < currentScene.members.length ? '. Selected and saved photos are kept.' : ''}`}>
+            {wholeSceneMarked
+                ? <>Unmark Scene ({wholeSceneCount})<kbd aria-hidden="true">D</kbd></>
+                : <>Mark Scene ({wholeSceneCount}) for Deletion<kbd aria-hidden="true">D</kbd></>}
+        </button>
+    );
+    // The desktop bar and the fullscreen bar carry the same buttons.
     const sceneOthersButton = canMarkSceneOthers && (
         <button
             onClick={() => toggleSceneOthers(currentPhotoName)}
@@ -1334,6 +1381,7 @@ function App() {
                                     : <>Mark Delete<kbd aria-hidden="true">d</kbd></>}
                             </button>
                             {sceneOthersButton}
+                            {wholeSceneButton}
                         </div>
                         <div className="control-group" role="group" aria-label="Photo tools">
                             <button
@@ -1900,6 +1948,7 @@ function App() {
                                     : <>Mark Delete<kbd aria-hidden="true">d</kbd></>}
                             </button>
                             {sceneOthersButton}
+                            {wholeSceneButton}
                         </div>
                         <div className="control-group" role="group" aria-label="Photo tools">
                             <button
@@ -1994,7 +2043,7 @@ function App() {
                     <p>
                         Photos shot moments apart, like the frames of a burst, share a bar under
                         the film strip. Select the keeper and <kbd>o</kbd> marks the rest of its
-                        scene for deletion.
+                        scene for deletion, or <kbd>Shift</kbd>+<kbd>D</kbd> marks the whole scene.
                     </p>
                     {exportStatus.selected_count > 0 && (
                         <p className="export-status">

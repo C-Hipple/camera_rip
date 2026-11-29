@@ -336,6 +336,48 @@ test('the scene button says so when the rest of the scene is selected too', asyn
   expect(button).toHaveAttribute('title', expect.stringMatching(/nothing to mark/));
 });
 
+test('Shift+D marks the whole scene for deletion and unmarks it again', async () => {
+  mockApi(burstSession);
+  render(<App />);
+  await screen.findByText('1 of 3 in this scene');
+
+  fireEvent.keyDown(window, { key: 'D', shiftKey: true });
+  await waitFor(() => expect(deletionCount()).toBe('Marked for Deletion (3)'));
+  // Only the burst; the pair after it is another scene
+  await waitFor(() => expect(JSON.parse(localStorage.getItem('camera-rip.pending.session-1')).deleted)
+    .toEqual(['100_IMG_0001.JPG', '100_IMG_0002.JPG', '100_IMG_0003.JPG']));
+
+  fireEvent.click(screen.getByRole('button', { name: /Unmark Scene \(3\)/ }));
+  await waitFor(() => expect(deletionCount()).toBe('Marked for Deletion (0)'));
+  fireEvent.click(screen.getByRole('button', { name: /Mark Scene \(3\) for Deletion/ }));
+  await waitFor(() => expect(deletionCount()).toBe('Marked for Deletion (3)'));
+});
+
+test('Shift+D keeps selected photos and acts like d outside a scene', async () => {
+  mockApi({ ...burstSession, scenes: [burstSession.scenes[0]] });
+  render(<App />);
+  await screen.findByText('1 of 3 in this scene');
+  fireEvent.keyDown(window, { key: 'k' });
+  fireEvent.keyDown(window, { key: 's' });
+  await screen.findByRole('button', { name: /Save 1 Selection/i });
+
+  // From an unchosen photo, the button counts the one being kept
+  fireEvent.keyDown(window, { key: 'j' });
+  expect(await screen.findByRole('button', { name: /Mark Scene \(2\/3\) for Deletion/ })).toBeInTheDocument();
+  fireEvent.keyDown(window, { key: 'k' });
+
+  fireEvent.keyDown(window, { key: 'D', shiftKey: true });
+  await waitFor(() => expect(deletionCount()).toBe('Marked for Deletion (2)'));
+  expect(screen.getByRole('button', { name: /Save 1 Selection/i })).toBeInTheDocument();
+
+  // Photo 4 shares no scene, so D marks just it
+  fireEvent.keyDown(window, { key: 'k' });
+  fireEvent.keyDown(window, { key: 'k' });
+  // Some keyboards report the letter unshifted with Shift held
+  fireEvent.keyDown(window, { key: 'd', shiftKey: true });
+  await waitFor(() => expect(deletionCount()).toBe('Marked for Deletion (3)'));
+});
+
 test('mobile: the selected panel marks the rest of the scene', async () => {
   fakeMobileViewport();
   mockApi(burstSession);
