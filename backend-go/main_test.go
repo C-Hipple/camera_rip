@@ -371,11 +371,17 @@ func TestGalleryErrorMessage(t *testing.T) {
 // galleryUploadRequest is what the fake gallery saw on its /api/upload route.
 type galleryUploadRequest struct {
 	password string
-	title    string
-	tags     string
-	album    string
-	filename string
-	body     []byte
+	// bodyPassword is a password sent as a form field, which it should not be.
+	bodyPassword  string
+	title         string
+	tags          string
+	album         string
+	filename      string
+	contentType   string
+	body          []byte
+	poster        []byte
+	contentLength int64
+	chunked       bool
 }
 
 // newFakeGallery stands in for the gallery API, recording the multipart upload
@@ -386,20 +392,28 @@ func newFakeGallery(t *testing.T, status int, response string, got *galleryUploa
 		if r.URL.Path != "/api/upload" {
 			t.Errorf("gallery got request for %q, want /api/upload", r.URL.Path)
 		}
+		got.password = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		got.contentLength = r.ContentLength
+		got.chunked = len(r.TransferEncoding) > 0
 		if err := r.ParseMultipartForm(8 << 20); err != nil {
 			t.Errorf("gallery could not parse multipart body: %v", err)
 			return
 		}
-		got.password = r.FormValue("password")
+		got.bodyPassword = r.FormValue("password")
 		got.title = r.FormValue("title")
 		got.tags = r.FormValue("tags")
 		got.album = r.FormValue("album")
 		if file, header, err := r.FormFile("photo"); err == nil {
 			defer file.Close()
 			got.filename = header.Filename
+			got.contentType = header.Header.Get("Content-Type")
 			got.body, _ = io.ReadAll(file)
 		} else {
 			t.Errorf("gallery got no 'photo' file: %v", err)
+		}
+		if file, _, err := r.FormFile("poster"); err == nil {
+			defer file.Close()
+			got.poster, _ = io.ReadAll(file)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
@@ -528,7 +542,16 @@ func TestGalleryUploadHandler(t *testing.T) {
 	}
 
 	if got.password != "hunter2" {
-		t.Errorf("gallery received password %q, want %q", got.password, "hunter2")
+		t.Errorf("gallery received password %q in the Authorization header, want %q", got.password, "hunter2")
+	}
+	if got.bodyPassword != "" {
+		t.Error("the password also travelled in the body")
+	}
+	if got.chunked || got.contentLength <= 0 {
+		t.Errorf("upload went out chunked=%v with length %d, want a Content-Length", got.chunked, got.contentLength)
+	}
+	if got.contentType != "image/jpeg" {
+		t.Errorf("photo part type = %q, want image/jpeg", got.contentType)
 	}
 	if got.title != "Sunrise" {
 		t.Errorf("gallery received title %q, want %q", got.title, "Sunrise")

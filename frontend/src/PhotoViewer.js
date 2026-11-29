@@ -203,6 +203,10 @@ function PhotoViewer({ photoName, directory, isSelected, isSaved, isDeleted, sub
 
     // Videos play with the browser's own controls; zoom and pan only make
     // sense for stills. key restarts playback when the clip changes.
+    // crossOrigin lets the gallery upload draw the paused frame as the clip's
+    // poster: in development the API is another origin, and without it the
+    // canvas would refuse to hand the pixels back. data-photo-name is how the
+    // upload finds this player.
     if (/\.mp4$/i.test(photoName)) {
         return (
             <div className="photo-container">
@@ -212,6 +216,8 @@ function PhotoViewer({ photoName, directory, isSelected, isSaved, isDeleted, sub
                         src={src}
                         controls
                         preload="metadata"
+                        crossOrigin="anonymous"
+                        data-photo-name={photoName}
                         className={`photo-display ${statusClass}`}
                     />
                 </div>
