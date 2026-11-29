@@ -170,15 +170,27 @@ test('Find Blurry leaves the view alone when every photo is in focus', async () 
   expect(screen.getByRole('option', { name: 'Marked for Deletion (0)' })).toBeInTheDocument();
 });
 
-test('a film strip longer than the photo list wraps around without a broken thumbnail', async () => {
+test('a film strip with fewer photos than slots shows each photo once', async () => {
   // Two photos is what a focus check that finds two missed shots leaves in
   // the deletion review.
   mockApi({ photos: ['100_IMG_0001.JPG', '100_IMG_0002.JPG'] });
   const { container } = render(<App />);
   await screen.findByRole('option', { name: /All Images \(2\)/i });
   const thumbs = Array.from(container.querySelectorAll('.carousel-thumbnail img'));
-  expect(thumbs).toHaveLength(7);
-  thumbs.forEach(img => expect(img.getAttribute('src')).toMatch(/100_IMG_000[12]\.JPG$/));
+  expect(thumbs.map(img => img.getAttribute('src').match(/100_IMG_000\d\.JPG$/)[0]))
+    .toEqual(['100_IMG_0001.JPG', '100_IMG_0002.JPG']);
+  expect(container.querySelector('.carousel-thumbnail.active img').getAttribute('src'))
+    .toMatch(/100_IMG_0001\.JPG$/);
+});
+
+test('a film strip with more photos than slots shows seven around the current one', async () => {
+  const photos = Array.from({ length: 10 }, (_, i) => `100_IMG_${String(i + 1).padStart(4, '0')}.JPG`);
+  mockApi({ photos });
+  const { container } = render(<App />);
+  await screen.findByRole('option', { name: /All Images \(10\)/i });
+  const names = Array.from(container.querySelectorAll('.carousel-thumbnail img'))
+    .map(img => img.getAttribute('src').match(/100_IMG_\d{4}\.JPG$/)[0]);
+  expect(names).toEqual([photos[7], photos[8], photos[9], photos[0], photos[1], photos[2], photos[3]]);
 });
 
 test('sidebar shows how full a connected SD card is', async () => {
