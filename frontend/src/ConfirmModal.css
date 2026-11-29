@@ -148,3 +148,50 @@ select.modal-input {
 .modal-button-upload:hover:not(:disabled) {
     background-color: #076678; /* Darker blue */
 }
+
+/* A video's poster frame in the gallery upload form */
+.modal-poster {
+    margin: 0 0 15px 0;
+}
+
+.modal-poster img,
+.modal-poster-missing {
+    display: block;
+    width: 100%;
+    max-height: 200px;
+    object-fit: contain;
+    border-radius: 4px;
+    background-color: #1d2021; /* Gruvbox Dark0 Hard */
+    margin: 0 0 8px 0;
+}
+
+.modal-poster-missing {
+    height: 120px;
+    line-height: 120px;
+    text-align: center;
+    color: #a89984;
+    font-size: 2rem;
+}
+
+.modal-poster .modal-hint {
+    margin-bottom: 0;
+}
+
+/* Upload progress for a clip that takes a while to send */
+.modal-upload-progress .modal-hint {
+    margin-bottom: 15px;
+}
+
+.modal-progress {
+    height: 8px;
+    border-radius: 4px;
+    background-color: #3c3836; /* Gruvbox Dark1 */
+    overflow: hidden;
+    margin: 0 0 8px 0;
+}
+
+.modal-progress-fill {
+    height: 100%;
+    background-color: #458588; /* Gruvbox Blue */
+    transition: width 0.2s ease;
+}

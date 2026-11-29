@@ -6,6 +6,7 @@ import PhotoViewer from './PhotoViewer';
 import ConfirmModal from './ConfirmModal';
 import RenameModal from './RenameModal';
 import GalleryUploadModal from './GalleryUploadModal';
+import { captureVideoFrame, findViewerVideo } from './videoFrame';
 import EditModal from './EditModal';
 
 const API_URL = process.env.REACT_APP_API_URL || 'http://localhost:5001';
@@ -224,6 +225,11 @@ function App() {
     // Holds the filename being uploaded; a non-null value opens the modal.
     const [galleryUploadPhoto, setGalleryUploadPhoto] = useState(null);
     const [isUploadingToGallery, setIsUploadingToGallery] = useState(false);
+    // A video goes up with the frame the viewer was paused on as its poster,
+    // and reports its progress as it goes, since a clip can take minutes.
+    const [galleryPoster, setGalleryPoster] = useState(null);
+    const [galleryProgress, setGalleryProgress] = useState(null);
+    const galleryAbortRef = useRef(null);
     // Adjustments the backend has applied, keyed by filename. Photos listed
     // here have a pristine copy in the session's unedited/ folder.
     const [edits, setEdits] = useState({});
@@ -916,42 +922,94 @@ function App() {
         setIsRenaming(false);
     };
 
-    // Post one selected photo to the gallery. The backend holds the gallery
-    // password and does the actual upload, so only the photo's identity and
-    // the title/tags typed into the modal are sent from here. The modal stays
+    // Open the upload form for a photo or video. A video's poster is grabbed
+    // now, from the player on screen, so the frame the user paused on is the
+    // one the gallery shows.
+    const openGalleryUpload = (filename) => {
+        setGalleryPoster(isVideo(filename) ? captureVideoFrame(findViewerVideo(filename)) : null);
+        setGalleryProgress(null);
+        setGalleryUploadPhoto(filename);
+    };
+
+    const cancelGalleryUpload = () => {
+        if (galleryAbortRef.current) galleryAbortRef.current.abort();
+    };
+
+    // Post one selected photo or video to the gallery. The backend holds the
+    // gallery password and does the actual upload, so only the file's identity
+    // and what was typed into the modal are sent from here. The modal stays
     // open on failure so a rejected upload can be retried without retyping.
     const handleGalleryUpload = async ({ title, tags, album }) => {
         const filename = galleryUploadPhoto;
         if (!filename) return;
+        const video = isVideo(filename);
         setIsUploadingToGallery(true);
         const toastId = toast.loading(`Uploading ${filename} to gallery...`);
+        const succeeded = (url) => {
+            const message = url
+                ? <span>Uploaded {filename} — <a href={url} target="_blank" rel="noreferrer">view in gallery</a></span>
+                : `Uploaded ${filename} to the gallery`;
+            toast.update(toastId, { render: message, type: "success", isLoading: false, autoClose: 8000 });
+            setGalleryUploadPhoto(null);
+        };
+        const failed = (message, autoClose = 8000) => {
+            toast.update(toastId, { render: message || 'Failed to upload to the gallery.', type: "error", isLoading: false, autoClose });
+        };
+
+        const body = { directory: currentDirectory, filename, title, tags, album };
+        if (video && galleryPoster) body.poster = galleryPoster.dataUrl;
+        const controller = video ? new AbortController() : null;
+        galleryAbortRef.current = controller;
         try {
             const response = await fetch(`${API_URL}/api/gallery-upload`, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
+                    // A video's upload streams its progress back as it goes.
+                    ...(video ? { Accept: 'application/x-ndjson' } : {}),
                 },
-                body: JSON.stringify({
-                    directory: currentDirectory,
-                    filename,
-                    title,
-                    tags,
-                    album
-                })
+                body: JSON.stringify(body),
+                ...(controller ? { signal: controller.signal } : {}),
             });
-            const data = await response.json().catch(() => ({}));
-            if (response.ok) {
-                const message = data.url
-                    ? <span>Uploaded {filename} — <a href={data.url} target="_blank" rel="noreferrer">view in gallery</a></span>
-                    : `Uploaded ${filename} to the gallery`;
-                toast.update(toastId, { render: message, type: "success", isLoading: false, autoClose: 8000 });
-                setGalleryUploadPhoto(null);
+            const contentType = (response.headers && response.headers.get && response.headers.get('Content-Type')) || '';
+            if (video && response.ok && contentType.includes('ndjson')) {
+                let outcome = null;
+                await readNDJSON(response, (evt) => {
+                    if (evt.type === 'start') {
+                        setGalleryProgress({ sent: 0, total: evt.total, phase: 'sending' });
+                    } else if (evt.type === 'progress') {
+                        setGalleryProgress({ sent: evt.sent, total: evt.total, phase: 'sending' });
+                        const percent = evt.total ? Math.round((evt.sent / evt.total) * 100) : 0;
+                        toast.update(toastId, { render: `Uploading ${filename} to gallery... ${percent}%` });
+                    } else if (evt.type === 'processing') {
+                        setGalleryProgress(prev => ({ ...(prev || {}), phase: 'processing' }));
+                        toast.update(toastId, { render: `Uploaded ${filename}, the gallery is storing it...` });
+                    } else if (evt.type === 'done' || evt.type === 'error') {
+                        outcome = evt;
+                    }
+                });
+                if (outcome && outcome.type === 'done') {
+                    succeeded(outcome.url);
+                } else {
+                    failed(outcome && outcome.error);
+                }
             } else {
-                toast.update(toastId, { render: data.error || 'Failed to upload to the gallery.', type: "error", isLoading: false, autoClose: 8000 });
+                const data = await response.json().catch(() => ({}));
+                if (response.ok) {
+                    succeeded(data.url);
+                } else {
+                    failed(data.error);
+                }
             }
         } catch (err) {
-            toast.update(toastId, { render: "Failed to upload to the gallery.", type: "error", isLoading: false, autoClose: 5000 });
+            if (controller && controller.signal.aborted) {
+                failed(`Stopped uploading ${filename}.`, 5000);
+            } else {
+                failed("Failed to upload to the gallery.", 5000);
+            }
         }
+        galleryAbortRef.current = null;
+        setGalleryProgress(null);
         setIsUploadingToGallery(false);
     };
 
@@ -1393,10 +1451,12 @@ function App() {
                             </button>
                             {canUploadToGallery && (
                                 <button
-                                    onClick={() => setGalleryUploadPhoto(currentPhotoName)}
+                                    onClick={() => openGalleryUpload(currentPhotoName)}
                                     disabled={isUploadingToGallery}
                                     className="upload-gallery-button"
-                                    title="Post this photo to the configured gallery">
+                                    title={isVideo(currentPhotoName)
+                                        ? 'Post this video to the configured gallery, with the frame on screen as its poster'
+                                        : 'Post this photo to the configured gallery'}>
                                     {isUploadingToGallery ? 'Uploading…' : 'Upload to Gallery'}
                                 </button>
                             )}
@@ -1457,6 +1517,10 @@ function App() {
                 galleryUrl={galleryConfig.base_url}
                 albums={galleryAlbums}
                 isBusy={isUploadingToGallery}
+                isVideo={isVideo(galleryUploadPhoto)}
+                poster={galleryPoster}
+                progress={galleryProgress}
+                onCancelUpload={isVideo(galleryUploadPhoto) ? cancelGalleryUpload : undefined}
             />
             <EditModal
                 isOpen={Boolean(editPhoto)}
@@ -1973,10 +2037,12 @@ function App() {
                             )}
                             {canUploadToGallery && (
                                 <button
-                                    onClick={() => setGalleryUploadPhoto(currentPhotoName)}
+                                    onClick={() => openGalleryUpload(currentPhotoName)}
                                     disabled={isUploadingToGallery}
                                     className="upload-gallery-button"
-                                    title="Post this photo to the configured gallery">
+                                    title={isVideo(currentPhotoName)
+                                        ? 'Post this video to the configured gallery, with the frame on screen as its poster'
+                                        : 'Post this photo to the configured gallery'}>
                                     {isUploadingToGallery ? 'Uploading…' : 'Upload to Gallery'}
                                 </button>
                             )}
@@ -2102,7 +2168,7 @@ function App() {
                                 {canUploadToGallery && (
                                     <button
                                         className="mobile-upload-button"
-                                        onClick={() => setGalleryUploadPhoto(currentPhotoName)}
+                                        onClick={() => openGalleryUpload(currentPhotoName)}
                                         disabled={isUploadingToGallery}
                                     >
                                         {isUploadingToGallery ? 'Uploading...' : '↑ Upload to Gallery'}

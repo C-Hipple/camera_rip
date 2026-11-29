@@ -555,6 +555,109 @@ test("the upload modal offers the gallery's albums and posts the one picked", as
   expect(screen.getByLabelText(/Title/i).value).toBe('');
 });
 
+// The gallery upload endpoint answering a video's upload with its progress
+// streamed as NDJSON, the way the backend does when asked for it.
+const mockVideoUpload = (events) => {
+  const base = global.fetch;
+  global.fetch = jest.fn((url, options) => {
+    if (String(url).includes('/api/gallery-upload')) {
+      return ndjsonResponse(events).then(response => ({
+        ...response,
+        headers: { get: (name) => (name.toLowerCase() === 'content-type' ? 'application/x-ndjson' : null) },
+      }));
+    }
+    return base(url, options);
+  });
+};
+
+test('a video goes up with the frame on screen as its poster, and shows its progress', async () => {
+  mockApi({
+    photos: ['100_MVI_0042.MP4'],
+    gallery: { configured: true, base_url: 'https://gallery.example' },
+  });
+  mockVideoUpload([
+    { type: 'start', total: 1000 },
+    { type: 'progress', sent: 400, total: 1000 },
+    { type: 'progress', sent: 1000, total: 1000 },
+    { type: 'processing' },
+    { type: 'done', status: 'uploaded', url: 'https://gallery.example/photo/7' },
+  ]);
+
+  // jsdom decodes no video and draws no canvas, so the player is given a
+  // paused frame and the canvas an answer.
+  const getContext = HTMLCanvasElement.prototype.getContext;
+  const toDataURL = HTMLCanvasElement.prototype.toDataURL;
+  HTMLCanvasElement.prototype.getContext = () => ({ drawImage: () => { } });
+  HTMLCanvasElement.prototype.toDataURL = () => 'data:image/jpeg;base64,FRAME';
+  try {
+    render(<App />);
+    await screen.findByRole('option', { name: /All Images \(1\)/i });
+    const player = await waitFor(() => {
+      const found = document.querySelector('video[data-photo-name="100_MVI_0042.MP4"]');
+      expect(found).not.toBeNull();
+      return found;
+    });
+    // The upload draws the frame off this player, so it must be readable
+    // across origins in development.
+    expect(player.getAttribute('crossorigin')).toBe('anonymous');
+    Object.defineProperty(player, 'readyState', { value: 4 });
+    Object.defineProperty(player, 'videoWidth', { value: 1920 });
+    Object.defineProperty(player, 'videoHeight', { value: 1080 });
+    Object.defineProperty(player, 'currentTime', { value: 3.4 });
+
+    fireEvent.keyDown(window, { key: 's' });
+    fireEvent.click(await screen.findByRole('button', { name: /Upload to Gallery/i }));
+
+    expect(await screen.findByText('Upload Video to Gallery')).toBeInTheDocument();
+    expect(screen.getByAltText('Poster frame at 0:03')).toHaveAttribute('src', 'data:image/jpeg;base64,FRAME');
+
+    fireEvent.change(screen.getByLabelText(/Title/i), { target: { value: 'Heron taking off' } });
+    fireEvent.click(screen.getByRole('button', { name: /^Upload$/i }));
+
+    await waitFor(() => expect(postedTo('/api/gallery-upload')).toEqual({
+      directory: 'session-1',
+      filename: '100_MVI_0042.MP4',
+      title: 'Heron taking off',
+      tags: '',
+      album: '',
+      poster: 'data:image/jpeg;base64,FRAME',
+    }));
+    const [, options] = global.fetch.mock.calls.find(([url]) => String(url).includes('/api/gallery-upload'));
+    expect(options.headers.Accept).toBe('application/x-ndjson');
+    // The upload finished, so the form closes
+    await waitFor(() => expect(screen.queryByText('Upload Video to Gallery')).not.toBeInTheDocument());
+  } finally {
+    HTMLCanvasElement.prototype.getContext = getContext;
+    HTMLCanvasElement.prototype.toDataURL = toDataURL;
+  }
+});
+
+test('a failed video upload keeps the form open with what was typed', async () => {
+  mockApi({
+    photos: ['100_MVI_0042.MP4'],
+    gallery: { configured: true, base_url: 'https://gallery.example' },
+  });
+  mockVideoUpload([
+    { type: 'start', total: 1000 },
+    { type: 'error', status: 413, error: 'video is larger than 500 MB' },
+  ]);
+  render(<App />);
+  await screen.findByRole('option', { name: /All Images \(1\)/i });
+
+  fireEvent.keyDown(window, { key: 's' });
+  fireEvent.click(await screen.findByRole('button', { name: /Upload to Gallery/i }));
+  // jsdom has no frame to give, so the form says the gallery will use a
+  // placeholder rather than showing a broken preview
+  expect(await screen.findByText(/show a placeholder/i)).toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText(/Title/i), { target: { value: 'Heron' } });
+  fireEvent.click(screen.getByRole('button', { name: /^Upload$/i }));
+
+  expect(await screen.findByText('video is larger than 500 MB')).toBeInTheDocument();
+  expect(postedTo('/api/gallery-upload').poster).toBeUndefined();
+  expect(screen.getByText('Upload Video to Gallery')).toBeInTheDocument();
+  expect(screen.getByLabelText(/Title/i).value).toBe('Heron');
+});
+
 test('gallery upload button stays hidden when the backend has no gallery configured', async () => {
   mockApi({ photos: ['100_IMG_0001.JPG'], gallery: { configured: false, base_url: '' } });
   render(<App />);

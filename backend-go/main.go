@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"embed"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"image/jpeg"
@@ -1696,16 +1699,28 @@ func exportStatusHandler(w http.ResponseWriter, r *http.Request) {
 
 // --- Gallery upload ---
 //
-// Selected photographs can be posted straight to a photo gallery that exposes
-// the documented multipart POST /api/upload endpoint. The gallery's address and
-// password come from the environment (GALLERY_BASE_URL / GALLERY_PASSWORD) and
-// the password never reaches the browser: the frontend asks this server to do
-// the upload, and only the password-free parts (title, tags) travel with it.
+// Selected photographs and videos can be posted straight to a photo gallery
+// that exposes the documented multipart POST /api/upload endpoint. The
+// gallery's address and password come from the environment (GALLERY_BASE_URL /
+// GALLERY_PASSWORD) and the password never reaches the browser: the frontend
+// asks this server to do the upload, and only the password-free parts (title,
+// tags, a video's poster frame) travel with it.
 
 const (
-	galleryUploadPath    = "/api/upload"
-	galleryAlbumsPath    = "/api/albums"
+	galleryUploadPath = "/api/upload"
+	galleryAlbumsPath = "/api/albums"
+	// galleryUploadTimeout is the base allowance for one upload, which grows
+	// with the file at galleryMinThroughput: a 400 MB clip over a modest
+	// upstream takes minutes, and should not be cut off at the two a
+	// photograph needs.
 	galleryUploadTimeout = 2 * time.Minute
+	galleryMinThroughput = 256 << 10 // bytes per second, about 2 Mbit/s
+	// The browser's request carries the poster frame as a data URL, so it is
+	// the frame plus a third, plus the fields.
+	galleryRequestLimit = 48 << 20
+	maxPosterBytes      = 32 << 20
+	// How often a streamed upload reports its progress.
+	galleryProgressInterval = 200 * time.Millisecond
 	// The album list is a small read the upload modal waits on, so it gets a
 	// far shorter leash than an upload of a 40 MB photograph.
 	galleryAlbumsTimeout = 15 * time.Second
@@ -1772,53 +1787,134 @@ func normalizeTags(input string) string {
 	return strings.Join(tags, ", ")
 }
 
-// galleryContentType maps a filename to the image type the gallery accepts.
+// galleryContentType maps a filename to the type the gallery accepts.
 func galleryContentType(filename string) string {
 	switch strings.ToLower(filepath.Ext(filename)) {
 	case ".png":
 		return "image/png"
 	case ".gif":
 		return "image/gif"
+	case ".mp4":
+		return "video/mp4"
 	default:
 		return "image/jpeg"
 	}
 }
 
-// galleryImageBytes returns the bytes to upload for a photo along with the
-// filename to send them under. RAW files travel as their embedded JPEG
-// preview, since the gallery only takes JPEG, PNG and GIF.
-func galleryImageBytes(photoPath, filename string) (string, []byte, error) {
+// galleryFile is one file on its way to the gallery: the name to send it
+// under, its type and length, and how to read it. A video is read off the disk
+// as it goes rather than into memory, since a clip runs to hundreds of
+// megabytes.
+type galleryFile struct {
+	name        string
+	contentType string
+	size        int64
+	video       bool
+	open        func() (io.ReadCloser, error)
+}
+
+func bytesGalleryFile(name string, data []byte) *galleryFile {
+	return &galleryFile{
+		name:        name,
+		contentType: galleryContentType(name),
+		size:        int64(len(data)),
+		open:        func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil },
+	}
+}
+
+// galleryUploadSource works out what to upload for a photo or video. RAW
+// files travel as their embedded JPEG preview, since the gallery only takes
+// JPEG, PNG and GIF photographs; MP4 clips travel as they are.
+func galleryUploadSource(photoPath, filename string) (*galleryFile, error) {
 	if isRawFile(filename) {
 		jpegData, err := extractEmbeddedJPEG(photoPath)
 		if err != nil {
-			return "", nil, err
+			return nil, err
 		}
-		return strings.TrimSuffix(filename, filepath.Ext(filename)) + ".JPG", jpegData, nil
+		return bytesGalleryFile(strings.TrimSuffix(filename, filepath.Ext(filename))+".JPG", jpegData), nil
 	}
 
 	switch strings.ToLower(filepath.Ext(filename)) {
 	case ".jpg", ".jpeg", ".png", ".gif":
-	default:
-		return "", nil, fmt.Errorf("the gallery only accepts JPEG, PNG and GIF files")
+		data, err := os.ReadFile(photoPath)
+		if err != nil {
+			return nil, err
+		}
+		return bytesGalleryFile(filename, data), nil
+	case ".mp4":
+		info, err := os.Stat(photoPath)
+		if err != nil {
+			return nil, err
+		}
+		return &galleryFile{
+			name:        filename,
+			contentType: "video/mp4",
+			size:        info.Size(),
+			video:       true,
+			open:        func() (io.ReadCloser, error) { return os.Open(photoPath) },
+		}, nil
 	}
-	data, err := os.ReadFile(photoPath)
-	if err != nil {
-		return "", nil, err
-	}
-	return filename, data, nil
+	return nil, fmt.Errorf("the gallery only accepts JPEG, PNG and GIF photos and MP4 videos")
 }
 
-// buildGalleryUpload assembles the multipart body the gallery expects: the
-// password, the image itself, and whichever of title/tags/album the user filled
-// in. An empty album is left out entirely, which is what the gallery reads as
-// "file it nowhere".
-func buildGalleryUpload(filename string, image []byte, title, tags, album string) (*bytes.Buffer, string, error) {
-	body := &bytes.Buffer{}
-	mw := multipart.NewWriter(body)
-
-	if err := mw.WriteField("password", galleryPassword); err != nil {
-		return nil, "", err
+// decodePoster reads the poster frame the browser grabbed from a video, sent
+// as a data URL. Only a JPEG or PNG is passed on: anything else would be
+// refused by the gallery after the whole video had gone up.
+func decodePoster(dataURL string) ([]byte, error) {
+	meta, payload, ok := strings.Cut(dataURL, ",")
+	if !ok || !strings.HasPrefix(meta, "data:image/") || !strings.HasSuffix(meta, ";base64") {
+		return nil, fmt.Errorf("it is not an image data URL")
 	}
+	if base64.StdEncoding.DecodedLen(len(payload)) > maxPosterBytes {
+		return nil, fmt.Errorf("it is larger than %d MB", maxPosterBytes>>20)
+	}
+	data, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil {
+		return nil, fmt.Errorf("it is not valid base64")
+	}
+	switch http.DetectContentType(data) {
+	case "image/jpeg", "image/png":
+		return data, nil
+	}
+	return nil, fmt.Errorf("it is not a JPEG or PNG")
+}
+
+// countingReader tells onRead how many bytes have been read so far.
+type countingReader struct {
+	r      io.Reader
+	n      int64
+	onRead func(int64)
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n > 0 {
+		c.n += int64(n)
+		if c.onRead != nil {
+			c.onRead(c.n)
+		}
+	}
+	return n, err
+}
+
+type readCloser struct {
+	io.Reader
+	io.Closer
+}
+
+// galleryBody assembles the multipart body the gallery expects: whichever of
+// title/tags/album the user filled in, a video's poster frame, then the file
+// itself. An empty album is left out entirely, which is what the gallery reads
+// as "file it nowhere". Everything around the file is laid out up front, so
+// the body's exact length is known and goes out as Content-Length while the
+// file streams off the disk; onRead hears how much of the file has gone.
+//
+// The password is not in the body: it goes in the Authorization header, so a
+// wrong one is refused before the gallery reads a byte of a 400 MB clip.
+func galleryBody(file *galleryFile, poster []byte, title, tags, album string, onRead func(int64)) (io.ReadCloser, string, int64, error) {
+	var head bytes.Buffer
+	mw := multipart.NewWriter(&head)
+
 	optional := []struct{ name, value string }{
 		{"title", strings.TrimSpace(title)},
 		{"tags", normalizeTags(tags)},
@@ -1829,26 +1925,126 @@ func buildGalleryUpload(filename string, image []byte, title, tags, album string
 			continue
 		}
 		if err := mw.WriteField(field.name, field.value); err != nil {
-			return nil, "", err
+			return nil, "", 0, err
+		}
+	}
+
+	if len(poster) > 0 {
+		header := make(textproto.MIMEHeader)
+		header.Set("Content-Disposition", `form-data; name="poster"; filename="poster.jpg"`)
+		header.Set("Content-Type", http.DetectContentType(poster))
+		part, err := mw.CreatePart(header)
+		if err != nil {
+			return nil, "", 0, err
+		}
+		if _, err := part.Write(poster); err != nil {
+			return nil, "", 0, err
 		}
 	}
 
 	// CreateFormFile would label the part application/octet-stream; the
-	// gallery is happier being told what the image actually is.
+	// gallery is happier being told what the file actually is.
 	header := make(textproto.MIMEHeader)
-	header.Set("Content-Disposition", fmt.Sprintf(`form-data; name="photo"; filename="%s"`, quoteEscaper.Replace(filename)))
-	header.Set("Content-Type", galleryContentType(filename))
-	part, err := mw.CreatePart(header)
-	if err != nil {
-		return nil, "", err
+	header.Set("Content-Disposition", fmt.Sprintf(`form-data; name="photo"; filename="%s"`, quoteEscaper.Replace(file.name)))
+	header.Set("Content-Type", file.contentType)
+	if _, err := mw.CreatePart(header); err != nil {
+		return nil, "", 0, err
 	}
-	if _, err := part.Write(image); err != nil {
-		return nil, "", err
-	}
+	// The closing boundary is written now and cut off the end, to be sent
+	// after the file.
+	prefix := head.Len()
 	if err := mw.Close(); err != nil {
-		return nil, "", err
+		return nil, "", 0, err
 	}
-	return body, mw.FormDataContentType(), nil
+	tail := bytes.Clone(head.Bytes()[prefix:])
+	head.Truncate(prefix)
+
+	src, err := file.open()
+	if err != nil {
+		return nil, "", 0, err
+	}
+	body := readCloser{
+		Reader: io.MultiReader(&head, &countingReader{r: src, onRead: onRead}, bytes.NewReader(tail)),
+		Closer: src,
+	}
+	return body, mw.FormDataContentType(), int64(prefix) + file.size + int64(len(tail)), nil
+}
+
+// galleryTimeout is how long an upload of length bytes may take.
+func galleryTimeout(length int64) time.Duration {
+	return galleryUploadTimeout + time.Duration(length/galleryMinThroughput)*time.Second
+}
+
+// galleryProgress streams an upload's progress to the browser as NDJSON, the
+// way an import reports its own. Reads of the file happen on the HTTP client's
+// goroutine while the handler waits for the gallery's answer, so every write
+// to the response goes through the mutex, and once the answer is in, stop
+// keeps a late read from writing after it.
+type galleryProgress struct {
+	mu       sync.Mutex
+	enc      *json.Encoder
+	flusher  http.Flusher
+	total    int64
+	last     time.Time
+	finished bool
+	stopped  bool
+}
+
+func newGalleryProgress(w http.ResponseWriter, total int64) *galleryProgress {
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	flusher, _ := w.(http.Flusher)
+	return &galleryProgress{enc: json.NewEncoder(w), flusher: flusher, total: total}
+}
+
+func (p *galleryProgress) writeLocked(event map[string]interface{}) {
+	if err := p.enc.Encode(event); err != nil {
+		return
+	}
+	if p.flusher != nil {
+		p.flusher.Flush()
+	}
+}
+
+// send writes one event, unless the upload has already been answered.
+func (p *galleryProgress) send(event map[string]interface{}) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.stopped {
+		p.writeLocked(event)
+	}
+}
+
+// read reports how much of the file has gone, at most every
+// galleryProgressInterval, and says so once all of it has: the gallery then
+// has the clip to clean and store, which takes a moment of its own.
+func (p *galleryProgress) read(sent int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stopped || p.finished {
+		return
+	}
+	now := time.Now()
+	if sent < p.total && now.Sub(p.last) < galleryProgressInterval {
+		return
+	}
+	p.last = now
+	p.writeLocked(map[string]interface{}{"type": "progress", "sent": sent, "total": p.total})
+	if sent >= p.total {
+		p.finished = true
+		p.writeLocked(map[string]interface{}{"type": "processing"})
+	}
+}
+
+// end writes the last event and stops any more.
+func (p *galleryProgress) end(event map[string]interface{}) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.stopped {
+		p.writeLocked(event)
+	}
+	p.stopped = true
 }
 
 // galleryPhotoURL digs a viewable link out of a successful upload response so
@@ -1888,7 +2084,7 @@ func galleryErrorMessage(status int, parsed map[string]interface{}, body []byte)
 	case http.StatusUnauthorized:
 		return "The gallery rejected the password (check GALLERY_PASSWORD)"
 	case http.StatusRequestEntityTooLarge:
-		return "The photo is larger than the gallery's upload limit"
+		return "The file is larger than the gallery's upload limit"
 	case http.StatusTooManyRequests:
 		return "The gallery is rate limiting uploads from this address, try again shortly"
 	}
@@ -1994,6 +2190,11 @@ func galleryAlbumsHandler(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]interface{}{"albums": albums})
 }
 
+// galleryUploadHandler posts one photo or video to the gallery. A client that
+// accepts application/x-ndjson gets the upload's progress streamed back as it
+// goes (start, progress, processing, then done or error), which is what the
+// frontend asks for with a video; anything else gets one JSON answer at the
+// end, carrying the gallery's own status code on failure.
 func galleryUploadHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "POST" {
 		writeJSONError(w, http.StatusMethodNotAllowed, "Method not allowed")
@@ -2012,7 +2213,11 @@ func galleryUploadHandler(w http.ResponseWriter, r *http.Request) {
 		// Album is the id (or slug) of one of the albums /api/gallery-albums
 		// listed, or empty for a photo that belongs to no album.
 		Album string `json:"album"`
+		// Poster is the frame of a video the browser grabbed to stand for it
+		// in the gallery, as a data URL. Ignored for a photo.
+		Poster string `json:"poster"`
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, galleryRequestLimit)
 	if err := json.NewDecoder(r.Body).Decode(&data); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "Invalid request body")
 		return
@@ -2031,39 +2236,79 @@ func galleryUploadHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	uploadName, image, err := galleryImageBytes(photoPath, data.Filename)
+	file, err := galleryUploadSource(photoPath, data.Filename)
 	if err != nil {
 		log.Printf("Gallery upload: cannot read %s: %v", photoPath, err)
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Could not read the photo to upload: %v", err))
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Could not read the file to upload: %v", err))
 		return
 	}
+	var poster []byte
+	if file.video && data.Poster != "" {
+		if poster, err = decodePoster(data.Poster); err != nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("The poster frame could not be used: %v", err))
+			return
+		}
+	}
 
-	body, contentType, err := buildGalleryUpload(uploadName, image, data.Title, data.Tags, data.Album)
+	// From the first streamed line on the status is fixed at 200, so a
+	// failure becomes an error event rather than a status code.
+	var progress *galleryProgress
+	var onRead func(int64)
+	if strings.Contains(r.Header.Get("Accept"), "application/x-ndjson") {
+		progress = newGalleryProgress(w, file.size)
+		onRead = progress.read
+	}
+	fail := func(status int, message string) {
+		if progress != nil {
+			progress.end(map[string]interface{}{"type": "error", "status": status, "error": message})
+			return
+		}
+		writeJSONError(w, status, message)
+	}
+
+	body, contentType, length, err := galleryBody(file, poster, data.Title, data.Tags, data.Album, onRead)
 	if err != nil {
 		log.Printf("Gallery upload: failed to build request body: %v", err)
-		writeJSONError(w, http.StatusInternalServerError, "Failed to build the upload request")
+		fail(http.StatusInternalServerError, "Failed to build the upload request")
 		return
+	}
+	if progress != nil {
+		progress.send(map[string]interface{}{"type": "start", "total": file.size})
 	}
 
-	req, err := http.NewRequest("POST", galleryBaseURL+galleryUploadPath, body)
+	// The upload rides on the browser's request, so closing the tab or
+	// pressing cancel stops it rather than leaving it running here.
+	ctx, cancel := context.WithTimeout(r.Context(), galleryTimeout(length))
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "POST", galleryBaseURL+galleryUploadPath, body)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Invalid gallery URL: "+galleryBaseURL)
+		body.Close()
+		fail(http.StatusInternalServerError, "Invalid gallery URL: "+galleryBaseURL)
 		return
 	}
+	req.ContentLength = length
 	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("Authorization", "Bearer "+galleryPassword)
 
-	client := &http.Client{Timeout: galleryUploadTimeout}
-	resp, err := client.Do(req)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		log.Printf("Gallery upload: request to %s failed: %v", galleryBaseURL+galleryUploadPath, err)
-		writeJSONError(w, http.StatusBadGateway, "Could not reach the gallery at "+galleryBaseURL)
+		switch {
+		case r.Context().Err() != nil:
+			log.Printf("Gallery upload of %s cancelled", data.Filename)
+		case errors.Is(err, context.DeadlineExceeded):
+			log.Printf("Gallery upload of %s timed out after %s", data.Filename, galleryTimeout(length))
+			fail(http.StatusGatewayTimeout, "The gallery did not finish taking the upload in time")
+		default:
+			log.Printf("Gallery upload: request to %s failed: %v", galleryBaseURL+galleryUploadPath, err)
+			fail(http.StatusBadGateway, "Could not reach the gallery at "+galleryBaseURL)
+		}
 		return
 	}
 	defer resp.Body.Close()
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, galleryResponseLimit))
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, "Could not read the gallery's response")
+		fail(http.StatusBadGateway, "Could not read the gallery's response")
 		return
 	}
 	parsed := map[string]interface{}{}
@@ -2077,17 +2322,23 @@ func galleryUploadHandler(w http.ResponseWriter, r *http.Request) {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		message := galleryErrorMessage(resp.StatusCode, parsed, respBody)
 		log.Printf("Gallery upload of %s rejected with HTTP %d: %s", data.Filename, resp.StatusCode, message)
-		writeJSONError(w, resp.StatusCode, message)
+		fail(resp.StatusCode, message)
 		return
 	}
 
 	log.Printf("Uploaded %s to gallery %s", data.Filename, galleryBaseURL)
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
+	result := map[string]interface{}{
 		"status":  "uploaded",
 		"url":     galleryPhotoURL(parsed),
 		"gallery": parsed,
-	})
+	}
+	if progress != nil {
+		result["type"] = "done"
+		progress.end(result)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(result)
 }
 
 func deleteImportedHandler(w http.ResponseWriter, r *http.Request) {
