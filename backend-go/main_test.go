@@ -758,3 +758,77 @@ func TestGalleryAlbumsHandlerReportsFailures(t *testing.T) {
 		t.Errorf("unconfigured gallery returned %d, want 503", w.Code)
 	}
 }
+
+func postDeletePhotos(t *testing.T, directory string, files ...string) map[string]interface{} {
+	t.Helper()
+	body, _ := json.Marshal(map[string]interface{}{"directory": directory, "files": files})
+	w := httptest.NewRecorder()
+	deletePhotosHandler(w, httptest.NewRequest("POST", "/api/delete-photos", strings.NewReader(string(body))))
+	if w.Code != http.StatusOK {
+		t.Fatalf("delete-photos returned %d: %s", w.Code, w.Body.String())
+	}
+	var reply map[string]interface{}
+	if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil {
+		t.Fatal(err)
+	}
+	return reply
+}
+
+// Deleting the last photos in a session removes the folder and its thumbnails,
+// but only when nothing worth keeping is left behind.
+func TestDeletePhotosRemovesEmptySession(t *testing.T) {
+	photoBaseDir = t.TempDir()
+	oldThumbs := thumbnailCacheDir
+	thumbnailCacheDir = filepath.Join(photoBaseDir, ".thumbnails")
+	t.Cleanup(func() { thumbnailCacheDir = oldThumbs })
+
+	session := "2026-01-01 Birds"
+	dir := filepath.Join(photoBaseDir, session)
+	writeTestFile(t, dir, "100_IMG_0001.JPG")
+	writeTestFile(t, dir, "100_IMG_0002.JPG")
+	writeTestFile(t, dir, "._100_IMG_0001.JPG")
+	writeTestFile(t, filepath.Join(dir, uneditedDirName), "100_IMG_0001.JPG")
+	writeTestFile(t, dir, editsFileName)
+	if err := os.MkdirAll(filepath.Join(dir, "selected", "raw"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(thumbnailCacheDir, session), "100_IMG_0001.JPG")
+
+	// One photo left: the folder stays.
+	if reply := postDeletePhotos(t, session, "100_IMG_0001.JPG"); reply["directory_removed"] != false {
+		t.Fatalf("folder removed with a photo still in it: %v", reply)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("session folder gone too early: %v", err)
+	}
+
+	// The last one goes: so does the folder, and its thumbnail cache.
+	if reply := postDeletePhotos(t, session, "100_IMG_0002.JPG"); reply["directory_removed"] != true {
+		t.Fatalf("empty session was not removed: %v", reply)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Errorf("session folder still exists: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(thumbnailCacheDir, session)); !os.IsNotExist(err) {
+		t.Errorf("thumbnail cache still exists: %v", err)
+	}
+}
+
+func TestDeletePhotosKeepsSessionWithExports(t *testing.T) {
+	photoBaseDir = t.TempDir()
+	oldThumbs := thumbnailCacheDir
+	thumbnailCacheDir = filepath.Join(photoBaseDir, ".thumbnails")
+	t.Cleanup(func() { thumbnailCacheDir = oldThumbs })
+
+	session := "2026-01-02 Exported"
+	dir := filepath.Join(photoBaseDir, session)
+	writeTestFile(t, dir, "100_IMG_0001.JPG")
+	writeTestFile(t, filepath.Join(dir, "selected"), "100_IMG_0001.JPG")
+
+	if reply := postDeletePhotos(t, session, "100_IMG_0001.JPG"); reply["directory_removed"] != false {
+		t.Fatalf("session with an exported copy was removed: %v", reply)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "selected", "100_IMG_0001.JPG")); err != nil {
+		t.Errorf("exported copy lost: %v", err)
+	}
+}

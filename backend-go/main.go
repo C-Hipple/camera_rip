@@ -2747,13 +2747,66 @@ func deletePhotosHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Deleting every photo leaves an empty session behind; take the folder
+	// with it rather than leave a "(0 / 0)" entry in the selector.
+	directoryRemoved := false
+	if deletedCount > 0 {
+		directoryRemoved = removeSessionIfEmpty(data.Directory)
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"message":   "Delete operation complete",
-		"deleted":   deletedCount,
-		"not_found": notFoundCount,
-		"errors":    errorCount,
+		"message":           "Delete operation complete",
+		"deleted":           deletedCount,
+		"not_found":         notFoundCount,
+		"errors":            errorCount,
+		"directory_removed": directoryRemoved,
 	})
+}
+
+// removeSessionIfEmpty deletes a session folder, and its thumbnail cache, once
+// no photos are left in it. Only bookkeeping may remain: the edit record,
+// Finder droppings and empty subfolders. Anything else, above all a copy
+// already exported to selected/, keeps the folder, so this never destroys
+// work the photo deletion itself would not have.
+func removeSessionIfEmpty(directory string) bool {
+	if !validDirName(directory) {
+		return false
+	}
+	dir, err := safePhotoPath(directory)
+	if err != nil {
+		return false
+	}
+	if photos, err := listPhotoFiles(dir); err != nil || len(photos) > 0 {
+		return false
+	}
+	keep := false
+	err = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		name := d.Name()
+		if name == editsFileName || name == ".DS_Store" || strings.HasPrefix(name, "._") {
+			return nil
+		}
+		keep = true
+		return filepath.SkipAll
+	})
+	if err != nil || keep {
+		return false
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		log.Printf("Failed to remove empty session %s: %v", dir, err)
+		return false
+	}
+	log.Printf("Removed empty session folder: %s", directory)
+	if thumbs, err := filepath.Abs(filepath.Join(thumbnailCacheDir, directory)); err == nil {
+		os.RemoveAll(thumbs)
+	}
+	return true
 }
 
 // findCameraDirectories returns DCIM subdirectories whose suffix matches a supported brand
