@@ -870,3 +870,36 @@ test('RAW files cannot be edited', async () => {
   await screen.findByRole('option', { name: /All Images \(1\)/i });
   expect(screen.getByRole('button', { name: /^Edit$/i })).toBeDisabled();
 });
+
+test('deleting every photo in a session moves on once the backend removes its folder', async () => {
+  mockApi({
+    photos: ['100_IMG_0001.JPG'],
+    directories: [
+      { name: 'session-1', photo_count: 1, selected_count: 0 },
+      { name: 'session-2', photo_count: 3, selected_count: 0 },
+    ],
+  });
+  const baseFetch = global.fetch;
+  let removed = false;
+  global.fetch = jest.fn((url, options) => {
+    const path = String(url);
+    if (path.includes('/api/delete-photos')) {
+      removed = true;
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ deleted: 1, errors: 0, not_found: 0, directory_removed: true }) });
+    }
+    if (removed && path.includes('/api/directories')) {
+      return Promise.resolve({ ok: true, json: () => Promise.resolve([{ name: 'session-2', photo_count: 3, selected_count: 0 }]) });
+    }
+    return baseFetch(url, options);
+  });
+  render(<App />);
+  await screen.findByRole('option', { name: /All Images \(1\)/i });
+  fireEvent.keyDown(window, { key: 'd' });
+  const deletedOption = await screen.findByRole('option', { name: 'Marked for Deletion (1)' });
+  fireEvent.change(deletedOption.closest('select'), { target: { value: deletedOption.value } });
+  fireEvent.click(await screen.findByRole('button', { name: 'Delete 1 from Disk' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+
+  await waitFor(() => expect(global.fetch.mock.calls.some(([url]) => String(url).includes('/api/photos?directory=session-2'))).toBe(true));
+  expect(screen.queryByRole('option', { name: /session-1/ })).not.toBeInTheDocument();
+});

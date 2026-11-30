@@ -777,8 +777,30 @@ function App() {
             });
             const data = await response.json();
             if (response.ok) {
-                const message = `Deleted ${data.deleted} photos from hard drive${data.errors > 0 ? ` (${data.errors} errors)` : ''}`;
+                const removedNote = data.directory_removed ? `, and removed the now empty folder "${currentDirectory}"` : '';
+                const message = `Deleted ${data.deleted} photos from hard drive${data.errors > 0 ? ` (${data.errors} errors)` : ''}${removedNote}`;
                 toast.update(toastId, { render: message, type: "success", isLoading: false, autoClose: 5000 });
+                if (data.directory_removed) {
+                    // Nothing left to review here: move on to the next session.
+                    const removed = currentDirectory;
+                    setEdits({});
+                    setSelectedPhotos(new Set());
+                    setDeletedPhotos(new Set());
+                    setDirectories(prev => prev.filter(dir => dir.name !== removed));
+                    switchDirectory('');
+                    fetch(`${API_URL}/api/directories`)
+                        .then(res => res.json())
+                        .then(dirs => {
+                            if (dirs && !dirs.error) {
+                                setDirectories(dirs);
+                                prunePendingSelections(dirs.map(dir => dir.name));
+                                if (dirs.length > 0) switchDirectory(dirs[0].name);
+                            }
+                        })
+                        .catch(() => toast.error("Error fetching directories."));
+                    setIsDeletingPhotos(false);
+                    return;
+                }
                 // Refresh photos list
                 fetch(`${API_URL}/api/photos?directory=${encodeURIComponent(currentDirectory)}`)
                     .then(res => res.json())

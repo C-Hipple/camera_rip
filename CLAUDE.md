@@ -57,6 +57,7 @@ cd frontend && npx react-scripts test --watchAll=false  # Frontend tests
 ## Key Backend Concepts
 
 - **Photo storage:** `~/Pictures/photos/{timestamp-session}/` with a `selected/` subfolder and `selected/raw/` for raw files (CR3, ORF, etc.)
+- **Deleting from disk:** `/api/delete-photos` removes each file with its thumbnail and edit backup, and when that leaves the session with no photos, `removeSessionIfEmpty()` deletes the session folder and its thumbnail cache too, reporting `directory_removed`, after which the frontend switches to the next session. It keeps the folder if anything other than bookkeeping is left (the `.edits.json`, `._*`/`.DS_Store`, empty subfolders), above all a copy already exported to `selected/`.
 - **Thumbnail cache:** `~/Pictures/photos/.thumbnails/{session}/` — generated async by a 20-worker pool at 200x200px
 - **Filename prefixes:** Files are prefixed with their DCIM source folder number (e.g., `100_IMG_0001.JPG` from `100CANON/` or `100OLYMP/`) to prevent collisions across multiple DCIM folders
 - **Device detection:** Looks for mounted volumes at `/Volumes` (macOS) or `/media` (Linux), then scans for supported camera DCIM folders (Canon `*CANON`, Olympus `*OLYMP` and `*OMSYS`)
