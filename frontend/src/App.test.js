@@ -810,6 +810,27 @@ test('the editor posts the slider values and flags the photo as edited', async (
   expect(container.querySelectorAll('.carousel-thumbnail.edited').length).toBeGreaterThan(0);
 });
 
+test('the editor takes the place of the photo and its controls, and Cancel brings them back', async () => {
+  mockApi({ photos: ['100_IMG_0001.JPG', '100_IMG_0002.JPG'] });
+  const { container } = render(<App />);
+  await screen.findByRole('option', { name: /All Images \(2\)/i });
+
+  fireEvent.click(screen.getByRole('button', { name: /^Edit$/i }));
+  await screen.findByLabelText(/^Exposure$/i);
+  // Not a dialog over the review screen: the photo, film strip and review
+  // buttons make way so the preview can be as large as the photo was.
+  expect(container.querySelector('.modal-overlay')).toBeNull();
+  expect(container.querySelector('.App-main .edit-workspace')).toBeInTheDocument();
+  expect(container.querySelector('.main-photo-area')).toBeNull();
+  expect(container.querySelector('.carousel-wrapper')).toBeNull();
+  expect(screen.queryByRole('button', { name: /^Next/i })).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: /^Cancel/i }));
+  await waitFor(() => expect(container.querySelector('.edit-workspace')).toBeNull());
+  expect(screen.getByRole('button', { name: /^Next/i })).toBeInTheDocument();
+  expect(container.querySelector('.main-photo-area')).toBeInTheDocument();
+});
+
 test('the editor offers a grey-point picker, idle until the photo has loaded', async () => {
   mockApi({ photos: ['100_IMG_0001.JPG'] });
   render(<App />);

@@ -1219,6 +1219,19 @@ function App() {
         setCurrentIndex(newIndex);
     }, [currentIndex, filteredPhotos.length]);
 
+    // The editor takes over the main column, so opening it from fullscreen
+    // drops back to the normal layout first rather than editing underneath.
+    const openEditor = useCallback((photoName) => {
+        setIsFullscreen(false);
+        setEditPhoto(photoName);
+    }, []);
+
+    // The sidebar stays usable while editing; switching session takes the
+    // editor with it, since the photo it was editing belongs to the old one.
+    useEffect(() => {
+        setEditPhoto(null);
+    }, [currentDirectory]);
+
     useEffect(() => {
         const handleKeyDown = (e) => {
             // Ignore shortcuts while typing in a form field (e.g. the rename input)
@@ -1249,7 +1262,7 @@ function App() {
                 }
             } else if (e.key === 'e') {
                 if (isEditableImage(currentPhotoName)) {
-                    setEditPhoto(currentPhotoName);
+                    openEditor(currentPhotoName);
                 }
             } else if (e.key === 'c') {
                 if (edits[currentPhotoName]) {
@@ -1281,7 +1294,7 @@ function App() {
         return () => {
             window.removeEventListener('keydown', handleKeyDown);
         };
-    }, [currentIndex, filteredPhotos, handleSelection, handleDeletion, toggleSceneOthers, toggleWholeScene, navigate, pinnedPhoto, deletedPhotos, isFullscreen, editPhoto, edits, compareOriginal]);
+    }, [currentIndex, filteredPhotos, handleSelection, handleDeletion, toggleSceneOthers, toggleWholeScene, navigate, pinnedPhoto, deletedPhotos, isFullscreen, editPhoto, edits, compareOriginal, openEditor]);
 
     const currentPhotoName = filteredPhotos.length > 0 && currentIndex < filteredPhotos.length
         ? filteredPhotos[currentIndex]
@@ -1493,7 +1506,7 @@ function App() {
                         </div>
                         <div className="control-group" role="group" aria-label="Photo tools">
                             <button
-                                onClick={() => setEditPhoto(currentPhotoName)}
+                                onClick={() => openEditor(currentPhotoName)}
                                 disabled={!canEditCurrent || isSavingEdit}
                                 className={`edit-photo-button ${isEdited ? 'edited' : ''}`}
                                 title={canEditCurrent ? 'Crop, white balance, exposure and sky balance (e)' : 'RAW files cannot be edited'}>
@@ -1573,17 +1586,6 @@ function App() {
                 playerInfo={galleryPlayerInfo}
                 progress={galleryProgress}
                 onCancelUpload={isVideo(galleryUploadPhoto) ? cancelGalleryUpload : undefined}
-            />
-            <EditModal
-                isOpen={Boolean(editPhoto)}
-                onClose={() => { if (!isSavingEdit) setEditPhoto(null); }}
-                onApply={handleApplyEdit}
-                onRevert={() => handleRevertEdit(editPhoto)}
-                photoName={editPhoto}
-                directory={currentDirectory}
-                initialEdit={editPhoto ? edits[editPhoto] : null}
-                isEdited={Boolean(editPhoto && edits[editPhoto])}
-                isBusy={isSavingEdit}
             />
 
             <div className={`bottom-left-controls ${isSidebarCollapsed ? 'collapsed' : ''}`}>
@@ -1832,8 +1834,22 @@ function App() {
 
 
 
-            <main className="App-main">
-                {photos.length > 0 ? (
+            <main className={`App-main ${editPhoto ? 'editing' : ''}`}>
+                {editPhoto ? (
+                    // The editor stands in for the photo, film strip and review
+                    // buttons, so the preview is the size the photo was.
+                <EditModal
+                    isOpen={Boolean(editPhoto)}
+                    onClose={() => { if (!isSavingEdit) setEditPhoto(null); }}
+                    onApply={handleApplyEdit}
+                    onRevert={() => handleRevertEdit(editPhoto)}
+                    photoName={editPhoto}
+                    directory={currentDirectory}
+                    initialEdit={editPhoto ? edits[editPhoto] : null}
+                    isEdited={Boolean(editPhoto && edits[editPhoto])}
+                    isBusy={isSavingEdit}
+                />
+                ) : photos.length > 0 ? (
                     <>
                         {showThumbnailView ? (
                             <div className="thumbnail-view-section">
@@ -2028,6 +2044,7 @@ function App() {
                 {/* Grouped by what each button acts on: the photo row is the
                     review loop, the session row holds the batch actions, so a
                     destructive one never lands next to Next. */}
+                {!editPhoto && (<>
                 <div className="controls">
                     <div className="control-row control-row-photo">
                         <div className="control-group" role="group" aria-label="Navigate">
@@ -2068,7 +2085,7 @@ function App() {
                         </div>
                         <div className="control-group" role="group" aria-label="Photo tools">
                             <button
-                                onClick={() => setEditPhoto(currentPhotoName)}
+                                onClick={() => openEditor(currentPhotoName)}
                                 disabled={!canEditCurrent || isSavingEdit}
                                 className={`edit-photo-button ${isEdited ? 'edited' : ''}`}
                                 title={canEditCurrent ? 'Crop, white balance, exposure and sky balance (e)' : 'RAW files cannot be edited'}
@@ -2169,9 +2186,10 @@ function App() {
                         </p>
                     )}
                 </div>
+                </>)}
             </main>
 
-            {isMobile && photos.length > 0 && (
+            {isMobile && photos.length > 0 && !editPhoto && (
                 <div className="mobile-action-bar">
                     {currentPhotoName && (isSelected || isSaved) && (
                         <div className="mobile-selected-panel">
@@ -2261,7 +2279,7 @@ function App() {
                         </button>
                         <button
                             className={`mobile-grid-button ${isEdited ? 'active' : ''}`}
-                            onClick={() => setEditPhoto(currentPhotoName)}
+                            onClick={() => openEditor(currentPhotoName)}
                             disabled={!canEditCurrent || isSavingEdit}
                             aria-label="Edit photo"
                         >
