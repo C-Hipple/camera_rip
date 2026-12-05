@@ -290,9 +290,6 @@
     transform-origin: top right;
 }
 
-.edit-canvas-frame.cropped-view.zoomed:not(.picking) {
-    cursor: grab;
-}
 
 .edit-zoom-reset {
     padding: 3px 10px;
@@ -309,10 +306,14 @@
     background-color: #504945;
 }
 
-/* The cropped view is for looking, not cropping, so it drops the crosshair
-   unless the grey picker is armed. */
+/* In the cropped view a drag slides the photo under the crop, so the pointer
+   is a hand rather than the crosshair, unless the grey picker is armed. */
 .edit-canvas-frame.cropped-view:not(.picking) {
-    cursor: default;
+    cursor: grab;
+}
+
+.edit-canvas-frame.cropped-view:not(.picking):active {
+    cursor: grabbing;
 }
 
 /* Full / Cropped: a two-way switch beside the ratio lock, greyed out until
