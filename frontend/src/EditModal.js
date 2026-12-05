@@ -1,5 +1,10 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import HelpTip from './HelpTip';
+import {
+    MAX_MASKS, MAX_MASK_SHAPES, DEFAULT_FEATHER,
+    smoothstep, maskAdjusts, maskIsActive, throughMask, computeMaskWeights,
+    newMask, withMaskId, maskForSave, normalizeRange, shapeBetween, moveShape,
+} from './editMasks';
 import './ConfirmModal.css';
 import './EditModal.css';
 
@@ -86,13 +91,8 @@ const FULL_CROP = { x: 0, y: 0, w: 1, h: 1 };
 
 const isFullCrop = (crop) => !crop || (crop.x <= 0 && crop.y <= 0 && crop.w >= 1 && crop.h >= 1);
 
-// smoothstep ramps from 0 at lo to 1 at hi, flat at both ends, so a gradient or
-// mask built out of it has no visible seam where it starts or stops.
-export const smoothstep = (lo, hi, v) => {
-    if (hi <= lo) return 0;
-    const t = clamp01((v - lo) / (hi - lo));
-    return t * t * (3 - 2 * t);
-};
+// smoothstep lives with the masks, which build on it too.
+export { smoothstep };
 
 // applyHighlights bends the top of the display range, leaving everything below
 // the knee alone. A negative h rolls the highlights off: the open-ended range
@@ -227,6 +227,86 @@ export const buildRowLUTs = (settings, skyPull) => {
         g: buildToneLUT({ ...base, channelGain: gains.g }),
         b: buildToneLUT({ ...base, channelGain: gains.b }),
     };
+};
+
+// lutsForPull hands out the channel LUTs for one set of settings at a row's
+// share of the sky pull. The pull is flat above the horizon and gone below the
+// feather, so only the rows in between ever need a fresh trio.
+const lutsForPull = (settings) => {
+    const flat = buildRowLUTs(settings, 0);
+    let graded = flat;
+    let gradedFor = -1;
+    return (pull) => {
+        if (pull <= 0) return flat;
+        if (pull !== gradedFor) {
+            graded = buildRowLUTs(settings, pull);
+            gradedFor = pull;
+        }
+        return graded;
+    };
+};
+
+// renderTone is the backend's tone pass, applyTone in edit.go, over `src`: a
+// width x height picture of `region` of the upright photo, written into `dst`.
+// `layers` are the masks to blend in, in stacking order, each as the settings
+// it renders with (the whole-photo settings plus its own offsets, from
+// throughMask) and its weight at every pixel (from computeMaskWeights).
+//
+// Every pixel goes through the whole-photo LUTs, and each mask then blends its
+// own render of the same source value over that by its weight — the backend's
+// arithmetic step for step, so the two agree to the level.
+export const renderTone = (src, dst, width, height, region, settings, layers = []) => {
+    const pull = skyPullStops(settings.sky);
+    const horizon = settings.horizon || DEFAULT_HORIZON;
+    const base = lutsForPull(settings);
+    const layerLuts = layers.map(layer => lutsForPull(layer.settings));
+    const rowLuts = new Array(layers.length);
+    for (let y = 0; y < height; y++) {
+        // Rows are measured against the whole photo, as the backend grades it
+        // before cropping.
+        const rowPull = pull ? pull * skyGradientAt(region.y + ((y + 0.5) / height) * region.h, horizon) : 0;
+        const luts = base(rowPull);
+        for (let k = 0; k < layers.length; k++) rowLuts[k] = layerLuts[k](rowPull);
+        const end = (y + 1) * width;
+        for (let p = y * width; p < end; p++) {
+            const i = p * 4;
+            const r = src[i];
+            const g = src[i + 1];
+            const b = src[i + 2];
+            let or = luts.r[r];
+            let og = luts.g[g];
+            let ob = luts.b[b];
+            for (let k = 0; k < layers.length; k++) {
+                const w = layers[k].weights[p];
+                if (w === 0) continue;
+                const l = rowLuts[k];
+                or = Math.floor((or * (255 - w) + l.r[r] * w + 127) / 255);
+                og = Math.floor((og * (255 - w) + l.g[g] * w + 127) / 255);
+                ob = Math.floor((ob * (255 - w) + l.b[b] * w + 127) / 255);
+            }
+            dst[i] = or;
+            dst[i + 1] = og;
+            dst[i + 2] = ob;
+            dst[i + 3] = src[i + 3];
+        }
+    }
+};
+
+// The overlay tints what the mask on show covers, stronger where it applies
+// more, so its reach and its feather can be judged at a glance.
+const OVERLAY_COLOUR = [251, 73, 52]; // Gruvbox Red
+const OVERLAY_STRENGTH = 0.5;
+
+export const paintOverlay = (dst, weights) => {
+    for (let p = 0; p < weights.length; p++) {
+        const w = weights[p];
+        if (w === 0) continue;
+        const a = (w / 255) * OVERLAY_STRENGTH;
+        const i = p * 4;
+        dst[i] += (OVERLAY_COLOUR[0] - dst[i]) * a;
+        dst[i + 1] += (OVERLAY_COLOUR[1] - dst[i + 1]) * a;
+        dst[i + 2] += (OVERLAY_COLOUR[2] - dst[i + 2]) * a;
+    }
 };
 
 // rectBetween builds a normalized crop from two corners in any order.
@@ -408,6 +488,67 @@ export const EDIT_HELP = {
             until you bring the Horizon down.
         </>
     ),
+    layers: (
+        <>
+            <strong>Whole photo</strong> is what every slider moves until you add a mask. A mask
+            is a part of the photo you draw — the bird, say — with its own set of the same
+            sliders, added on top of the whole photo's. Pick a tab to choose which one the
+            sliders below adjust.
+        </>
+    ),
+    mask: (
+        <>
+            Drag on the photo to draw what this mask covers, and add more shapes to grow it.
+            Its sliders add to the whole photo's: Exposure +0.5 here makes the bird half a stop
+            brighter than everything else, and outside the mask nothing changes at all. Untick
+            <strong> Enabled</strong> to see the photo without it.
+        </>
+    ),
+    shapes: (
+        <>
+            <strong>Ellipse</strong> suits a bird, <strong>Rectangle</strong> a branch or a strip
+            of sky. <strong>Add</strong> grows the mask and <strong>Subtract</strong> cuts a shape
+            out of it; hold Alt to draw the other kind for one drag, and Shift for a circle or
+            square. Click a shape to select it, drag it to move it, drag a corner to resize it;
+            Delete removes it.
+        </>
+    ),
+    invert: (
+        <>
+            Flips the mask to cover everything except your shapes — the way to leave the bird
+            alone and change the background. Lift the whole photo for the bird, then take the
+            same amount back off here, and the background comes back exactly as shot, even a
+            sky the lift had blown out.
+        </>
+    ),
+    overlay: (
+        <>
+            Tints what the mask covers in red, stronger where it applies more. It shows by
+            itself while you draw or move a shape, while you drag Feather or the tone range,
+            and until you have moved one of this mask's sliders; tick it to keep it up.
+        </>
+    ),
+    feather: (
+        <>
+            How gently the selected shape fades in from its outline. At 0 the edge is hard; at
+            100 it only reaches full strength at the very centre. Nothing outside the outline is
+            ever touched — the dashed line inside is where full strength starts. 40–60 hides the
+            edge around most birds.
+        </>
+    ),
+    darkest: (
+        <>
+            Keeps the mask off anything darker than this, judged on the photo as shot. Raise it
+            to leave dark branches or deep shade out of a mask on a pale bird.
+        </>
+    ),
+    brightest: (
+        <>
+            Keeps the mask off anything brighter than this, judged on the photo as shot. The fix
+            for a halo: round a dark bird against a bright sky, pull it down until the red
+            overlay leaves the sky and stays on the bird.
+        </>
+    ),
     horizon: (
         <>
             Where the Sky pull stops. At <em>whole frame</em> it applies evenly everywhere;
@@ -417,6 +558,17 @@ export const EDIT_HELP = {
         </>
     ),
 };
+
+// A drag on the photo shorter than this many screen pixels is a click: with a
+// mask selected it picks the shape under the pointer instead of drawing one.
+const SHAPE_DRAG_THRESHOLD = 4;
+// A shape thinner than this fraction of the photo is a slip, and is dropped.
+const MIN_MASK_SHAPE = 0.01;
+// How far past the edge of the view, as a share of it, a mask shape can be
+// drawn or dragged: enough to cover a bird the frame cuts through.
+const MASK_POINTER_SLACK = 0.5;
+
+const MASK_NAME_PATTERN = /^Mask (\d+)$/;
 
 function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, initialEdit, isEdited, isBusy }) {
     const [temperature, setTemperature] = useState(0);
@@ -442,6 +594,31 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
     const [pan, setPan] = useState({ x: 0, y: 0 });
     // Held Space turns a drag in the full view into a pan rather than a crop.
     const spaceHeldRef = useRef(false);
+
+    // Masks: local adjustments, stacked over the whole-photo ones. The sliders
+    // adjust whichever layer is selected; null is the whole photo.
+    const [masks, setMasks] = useState([]);
+    const [activeMaskId, setActiveMaskId] = useState(null);
+    // The selected shape of the selected mask, by index, or null.
+    const [activeShape, setActiveShape] = useState(null);
+    // How the next shape is drawn: tool settings, so they carry over from
+    // one mask to the next rather than belonging to any one of them.
+    const [maskTool, setMaskTool] = useState('ellipse');
+    const [maskSubtract, setMaskSubtract] = useState(false);
+    const [drawFeather, setDrawFeather] = useState(DEFAULT_FEATHER);
+    // The overlay is kept up while this is ticked; otherwise it comes and goes
+    // with what is being done (see overlayMask below).
+    const [showOverlay, setShowOverlay] = useState(false);
+    const [maskDragging, setMaskDragging] = useState(false);
+    // Which kind of slider is held down: 'mask' for the ones that shape the
+    // mask, 'tone' for the ones that adjust what it covers.
+    const [sliderHold, setSliderHold] = useState(null);
+    // The window-level drag handlers read the masks through this.
+    const masksRef = useRef(masks);
+    masksRef.current = masks;
+    // Each mask's weight at every preview pixel, by mask id, kept until the
+    // frame or the mask's shapes change, so a slider move only reblends.
+    const maskWeightsRef = useRef(new Map());
 
     // Armed by the grey-point button; the next click on the photo samples
     // instead of starting a crop.
@@ -485,6 +662,10 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
         setSky(initialEdit?.sky || 0);
         setHorizon(initialEdit?.horizon || DEFAULT_HORIZON_PERCENT);
         setCrop(initialEdit?.crop || null);
+        setMasks((initialEdit?.masks || []).map(withMaskId));
+        setActiveMaskId(null);
+        setActiveShape(null);
+        maskWeightsRef.current = new Map();
         cancelCropViewTimer();
         setShowCropped(true);
         setImage(null);
@@ -525,6 +706,8 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
         return () => observer.disconnect();
     }, [isOpen, previewNode]);
 
+    const activeMask = (activeMaskId !== null && masks.find(m => m.id === activeMaskId)) || null;
+
     // What the preview shows: the crop on its own once there is one (unless the
     // full view was asked for), else the whole photo.
     const viewCropped = Boolean(image) && showCropped && !isFullCrop(crop);
@@ -536,7 +719,7 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
     // The window-level handlers read the view through this, so they need not
     // be re-attached on every scroll.
     const viewRef = useRef(null);
-    viewRef.current = { zoom, pan, display: sizes.display, area };
+    viewRef.current = { zoom, pan, display: sizes.display, area, region };
 
     // A different photo, a switch between the full and cropped views, or a
     // crop of another size starts again from the fitted view. Sliding the crop
@@ -615,8 +798,32 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
             window.removeEventListener('blur', blur);
         };
     }, [isOpen]);
+
+    // A held slider is let go wherever the pointer ends up.
+    useEffect(() => {
+        if (!sliderHold) return undefined;
+        const release = () => setSliderHold(null);
+        window.addEventListener('pointerup', release);
+        window.addEventListener('pointercancel', release);
+        return () => {
+            window.removeEventListener('pointerup', release);
+            window.removeEventListener('pointercancel', release);
+        };
+    }, [sliderHold]);
+
     const backingWidth = sizes.backing.width;
     const backingHeight = sizes.backing.height;
+
+    // The mask whose reach is tinted on the preview, if any. It shows while the
+    // mask is being shaped — a shape drawn or dragged, Feather or the tone
+    // range held — and before any of its sliders have moved, when there is
+    // nothing else to see of it; it goes while one of its sliders is held, so
+    // the change itself can be judged. Ticking the box keeps it up otherwise.
+    const overlayMask = activeMask && !activeMask.hidden &&
+        (sliderHold === 'mask' || maskDragging ||
+            (sliderHold !== 'tone' && (showOverlay || !maskAdjusts(activeMask))))
+        ? activeMask
+        : null;
 
     // Redraw whenever the image, its size or any of the controls change.
     useEffect(() => {
@@ -654,47 +861,30 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
                 frame = ctx.getImageData(0, 0, width, height);
                 sourceFrameRef.current = { image, regionKey, frame };
             }
-            if (exposure === 0 && black === 0 && highlights === 0 &&
-                shadows === 0 && sky === 0 && temperature === 0 && tint === 0) {
+
+            const view = { x: regionX, y: regionY, w: regionW, h: regionH };
+            const weightsFor = (mask) => {
+                const key = JSON.stringify([mask.shapes, Boolean(mask.invert), mask.range]);
+                const hit = maskWeightsRef.current.get(mask.id);
+                if (hit && hit.frame === frame && hit.key === key) return hit.weights;
+                const weights = computeMaskWeights(mask, frame.data, width, height, view);
+                maskWeightsRef.current.set(mask.id, { frame, key, weights });
+                return weights;
+            };
+            const settings = { temperature, tint, exposure, black, highlights, shadows, sky, horizon };
+            const layers = masks.filter(maskIsActive)
+                .map(mask => ({ settings: throughMask(settings, mask), weights: weightsFor(mask) }));
+            const overlay = overlayMask ? weightsFor(overlayMask) : null;
+
+            if (exposure === 0 && black === 0 && highlights === 0 && shadows === 0 && sky === 0 &&
+                temperature === 0 && tint === 0 && layers.length === 0 && !overlay) {
                 ctx.putImageData(frame, 0, 0);
                 return;
             }
 
             const adjusted = ctx.createImageData(width, height);
-            const src = frame.data;
-            const px = adjusted.data;
-            // The sky pull is the only adjustment that varies down the frame, so
-            // without one a single trio of LUTs covers the lot; with one each row
-            // gets its own, the way the backend walks the full-size photo. The
-            // gradient is flat above the horizon and gone below the feather, so
-            // only the rows inside the feather band need new ones.
-            const settings = { temperature, tint, exposure, black, highlights, shadows };
-            const pull = skyPullStops(sky);
-            const base = buildRowLUTs(settings, 0);
-            let graded = base;
-            let gradedFor = -1;
-            for (let y = 0; y < height; y++) {
-                let luts = base;
-                if (pull) {
-                    // Rows are measured against the whole photo, as the
-                    // backend grades it before cropping.
-                    const weight = skyGradientAt(regionY + ((y + 0.5) / height) * regionH, horizon);
-                    if (weight > 0) {
-                        if (weight !== gradedFor) {
-                            graded = buildRowLUTs(settings, pull * weight);
-                            gradedFor = weight;
-                        }
-                        luts = graded;
-                    }
-                }
-                const end = (y + 1) * width * 4;
-                for (let i = y * width * 4; i < end; i += 4) {
-                    px[i] = luts.r[src[i]];
-                    px[i + 1] = luts.g[src[i + 1]];
-                    px[i + 2] = luts.b[src[i + 2]];
-                    px[i + 3] = src[i + 3];
-                }
-            }
+            renderTone(frame.data, adjusted.data, width, height, view, settings, layers);
+            if (overlay) paintOverlay(adjusted.data, overlay);
             ctx.putImageData(adjusted, 0, 0);
         } catch (e) {
             // A tainted canvas can't be read back; the preview then shows the
@@ -703,15 +893,15 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
             drawRegion(ctx);
         }
     }, [image, backingWidth, backingHeight, regionX, regionY, regionW, regionH,
-        temperature, tint, exposure, black, highlights, shadows, sky, horizon]);
+        temperature, tint, exposure, black, highlights, shadows, sky, horizon, masks, overlayMask]);
 
     // sampleGrey reads a small patch of the untouched photo around a point and
-    // sets the white balance that turns it neutral. A patch rather than a single
-    // pixel so sensor noise in a smooth sky cannot swing the answer.
+    // returns the white balance that turns it neutral. A patch rather than a
+    // single pixel so sensor noise in a smooth sky cannot swing the answer.
     const sampleGrey = useCallback((point) => {
         const frame = sourceFrameRef.current?.frame;
         const canvas = canvasRef.current;
-        if (!frame || !canvas) return false;
+        if (!frame || !canvas) return null;
         const { width, height } = frame;
         const cx = Math.round(point.x * (width - 1));
         const cy = Math.round(point.y * (height - 1));
@@ -727,11 +917,8 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
                 n++;
             }
         }
-        if (!n) return false;
-        const wb = greyPointWhiteBalance(r / n, g / n, b / n);
-        setTemperature(wb.temperature);
-        setTint(wb.tint);
-        return true;
+        if (!n) return null;
+        return greyPointWhiteBalance(r / n, g / n, b / n);
     }, []);
 
     // Null whenever the lock is off or the photo hasn't loaded, which is the
@@ -754,6 +941,39 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
             y: clamp01((event.clientY - rect.top) / rect.height),
         };
     }, []);
+
+    // photoPointAt is where the pointer is on the whole photo, in fractions of
+    // it, whichever view is on show — mask shapes live in those coordinates
+    // like the crop does. It reaches `slack` of the view past its edges.
+    const photoPointAt = useCallback((event, slack = 0) => {
+        const frame = frameRef.current;
+        const view = viewRef.current;
+        if (!frame || !view) return { x: 0, y: 0 };
+        const rect = frame.getBoundingClientRect();
+        if (!rect.width || !rect.height) return { x: 0, y: 0 };
+        const fx = clamp((event.clientX - rect.left) / rect.width, -slack, 1 + slack);
+        const fy = clamp((event.clientY - rect.top) / rect.height, -slack, 1 + slack);
+        return { x: view.region.x + fx * view.region.w, y: view.region.y + fy * view.region.h };
+    }, []);
+
+    const updateMask = useCallback((id, change) => {
+        setMasks(current => current.map(m => (m.id === id ? change(m) : m)));
+    }, []);
+
+    // setShape puts `shape` at `index` of a mask's shapes; an index one past
+    // the end adds it.
+    const setShape = useCallback((maskId, index, shape) => {
+        updateMask(maskId, m => {
+            const shapes = [...m.shapes];
+            shapes[index] = shape;
+            return { ...m, shapes };
+        });
+    }, [updateMask]);
+
+    const removeShape = useCallback((maskId, index) => {
+        updateMask(maskId, m => ({ ...m, shapes: m.shapes.filter((_, i) => i !== index) }));
+        setActiveShape(null);
+    }, [updateMask]);
 
     // Dragging continues outside the frame, so the move/up listeners live on
     // the window rather than the crop box.
@@ -780,6 +1000,35 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
                 }));
                 return;
             }
+            if (drag.mode === 'shape-draw') {
+                if (drag.index === null) {
+                    // Until the pointer has really moved this is a click.
+                    const moved = Math.hypot(event.clientX - drag.startClient.x, event.clientY - drag.startClient.y);
+                    if (moved < SHAPE_DRAG_THRESHOLD) return;
+                    const mask = masksRef.current.find(m => m.id === drag.maskId);
+                    if (!mask || mask.shapes.length >= MAX_MASK_SHAPES) return;
+                    drag.index = mask.shapes.length;
+                    setActiveShape(drag.index);
+                }
+                const point = photoPointAt(event, MASK_POINTER_SLACK);
+                const box = event.shiftKey && drag.square > 0
+                    ? rectFromAnchor(drag.anchor, point, drag.square)
+                    : shapeBetween(drag.anchor, point);
+                setShape(drag.maskId, drag.index,
+                    { kind: drag.kind, ...box, feather: drag.feather, subtract: drag.subtract });
+                return;
+            }
+            if (drag.mode === 'shape-move') {
+                const point = photoPointAt(event, MASK_POINTER_SLACK);
+                setShape(drag.maskId, drag.index,
+                    moveShape(drag.origin, { x: point.x - drag.start.x, y: point.y - drag.start.y }));
+                return;
+            }
+            if (drag.mode === 'shape-resize') {
+                const point = photoPointAt(event, MASK_POINTER_SLACK);
+                setShape(drag.maskId, drag.index, { ...drag.origin, ...shapeBetween(drag.anchor, point, MIN_MASK_SHAPE) });
+                return;
+            }
             const point = pointAt(event);
             if (drag.mode === 'move') {
                 setCrop({
@@ -797,6 +1046,20 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
             if (!drag) return;
             dragRef.current = null;
             if (drag.mode === 'pan' || drag.mode === 'slide') return;
+            if (drag.mode.startsWith('shape-')) {
+                setMaskDragging(false);
+                if (drag.mode !== 'shape-draw') return;
+                if (drag.index === null) {
+                    // A click selects the shape it landed on, or nothing.
+                    setActiveShape(drag.clicked);
+                    return;
+                }
+                const drawn = masksRef.current.find(m => m.id === drag.maskId)?.shapes[drag.index];
+                if (drawn && (drawn.w < MIN_MASK_SHAPE || drawn.h < MIN_MASK_SHAPE)) {
+                    removeShape(drag.maskId, drag.index);
+                }
+                return;
+            }
             // A click rather than a drag means "no crop" — back to the full frame.
             setCrop(current => (current && (current.w < MIN_CROP || current.h < MIN_CROP) ? clearedCrop() : current));
             // Tweaking a crop that was already there keeps the full view, so
@@ -817,32 +1080,60 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
             window.removeEventListener('pointermove', handleMove);
             window.removeEventListener('pointerup', handleUp);
         };
-    }, [isOpen, pointAt, aspect, clearedCrop, cancelCropViewTimer]);
+    }, [isOpen, pointAt, photoPointAt, aspect, clearedCrop, cancelCropViewTimer, setShape, removeShape]);
 
     useEffect(() => {
         if (!isOpen) return undefined;
         const handleKey = (event) => {
-            if (event.key !== 'Escape' || isBusy) return;
-            // Escape backs out of the picker first, the editor second.
-            if (picking) {
-                setPicking(false);
-            } else {
-                onClose();
+            if (isBusy) return;
+            if (event.key === 'Escape') {
+                // Escape backs out of the picker first, then lets go of a
+                // selected shape, and only then closes the editor.
+                if (picking) {
+                    setPicking(false);
+                } else if (activeMaskId !== null && activeShape !== null) {
+                    setActiveShape(null);
+                } else {
+                    onClose();
+                }
+                return;
+            }
+            if ((event.key === 'Delete' || event.key === 'Backspace') &&
+                activeMaskId !== null && activeShape !== null) {
+                const target = event.target;
+                if (target && target.closest && target.closest('input, textarea, select')) return;
+                event.preventDefault();
+                removeShape(activeMaskId, activeShape);
             }
         };
         window.addEventListener('keydown', handleKey);
         return () => window.removeEventListener('keydown', handleKey);
-    }, [isOpen, isBusy, onClose, picking]);
+    }, [isOpen, isBusy, onClose, picking, activeMaskId, activeShape, removeShape]);
 
     const handlePointerDown = (event) => {
         if (isBusy || !image) return;
         event.preventDefault();
+        // The default is prevented, so focus would stay in the mask's name
+        // field and swallow the Delete meant for a shape.
+        if (document.activeElement && document.activeElement.tagName === 'INPUT') document.activeElement.blur();
         const point = pointAt(event);
 
         // While the picker is armed a click sets the white balance instead of
-        // starting a crop, then puts the pointer back to cropping.
+        // starting a crop, then puts the pointer back to cropping. On a mask
+        // it sets the mask's own offsets, so the spot comes out neutral where
+        // the mask covers it fully.
         if (picking) {
-            sampleGrey(point);
+            const wb = sampleGrey(point);
+            if (wb && activeMask) {
+                updateMask(activeMask.id, m => ({
+                    ...m,
+                    temperature: clamp(wb.temperature - temperature, -100, 100),
+                    tint: clamp(wb.tint - tint, -100, 100),
+                }));
+            } else if (wb) {
+                setTemperature(wb.temperature);
+                setTint(wb.tint);
+            }
             setPicking(false);
             return;
         }
@@ -852,6 +1143,45 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
             if (zoom > 1) {
                 dragRef.current = { mode: 'pan', start: { x: event.clientX, y: event.clientY }, origin: pan };
             }
+            return;
+        }
+
+        // With a mask selected a drag works its shapes, in either view: a
+        // corner resizes the selected shape, a drag inside it moves it, and a
+        // drag anywhere else draws a new one. Alt draws the other kind (an
+        // add in subtract mode, a cut in add mode); Shift, a circle.
+        if (activeMask) {
+            const ds = event.target.dataset || {};
+            const index = ds.shapeIndex !== undefined ? parseInt(ds.shapeIndex, 10) : null;
+            const shapes = activeMask.shapes;
+            const at = photoPointAt(event, MASK_POINTER_SLACK);
+            if (ds.shapeHandle && index !== null && shapes[index]) {
+                const s = shapes[index];
+                dragRef.current = {
+                    mode: 'shape-resize', maskId: activeMask.id, index, origin: s,
+                    anchor: {
+                        x: ds.shapeHandle.includes('w') ? s.x + s.w : s.x,
+                        y: ds.shapeHandle.includes('n') ? s.y + s.h : s.y,
+                    },
+                };
+            } else if (index !== null && index === activeShape && shapes[index] && !event.altKey && !event.shiftKey) {
+                dragRef.current = { mode: 'shape-move', maskId: activeMask.id, index, origin: shapes[index], start: at };
+            } else {
+                dragRef.current = {
+                    mode: 'shape-draw',
+                    maskId: activeMask.id,
+                    index: null,
+                    clicked: index,
+                    anchor: at,
+                    startClient: { x: event.clientX, y: event.clientY },
+                    kind: maskTool,
+                    subtract: maskSubtract !== Boolean(event.altKey),
+                    feather: drawFeather,
+                    // The w/h ratio, in photo fractions, of a box square in pixels.
+                    square: image.naturalWidth ? image.naturalHeight / image.naturalWidth : 0,
+                };
+            }
+            setMaskDragging(true);
             return;
         }
 
@@ -914,6 +1244,33 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
         if (next) setCrop(current => fitCropToAspect(current || FULL_CROP, next));
     };
 
+    // Picking a mask picks its newest shape too, so Feather reads the value
+    // of a shape that exists rather than the one the next shape would get.
+    const selectLayer = (id) => {
+        const mask = id === null ? null : masks.find(m => m.id === id);
+        setActiveMaskId(id);
+        setActiveShape(mask && mask.shapes.length ? mask.shapes.length - 1 : null);
+    };
+
+    // A new mask is named after the highest-numbered one so far, so deleting
+    // Mask 1 doesn't make the next one a second Mask 2.
+    const addMask = () => {
+        if (masks.length >= MAX_MASKS) return;
+        const highest = masks.reduce((n, m) => {
+            const match = MASK_NAME_PATTERN.exec(m.name || '');
+            return match ? Math.max(n, parseInt(match[1], 10)) : n;
+        }, 0);
+        const mask = newMask(Math.max(highest, masks.length) + 1);
+        setMasks(current => [...current, mask]);
+        selectLayer(mask.id);
+    };
+
+    const deleteMask = (id) => {
+        setMasks(current => current.filter(m => m.id !== id));
+        maskWeightsRef.current.delete(id);
+        selectLayer(null);
+    };
+
     if (!isOpen || !photoName) return null;
 
     const box = crop || FULL_CROP;
@@ -928,10 +1285,35 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
 
     const apply = () => {
         if (isBusy) return;
-        onApply({ crop: cropped ? box : null, temperature, tint, exposure, black, highlights, shadows, sky, horizon });
+        onApply({
+            crop: cropped ? box : null, temperature, tint, exposure, black, highlights, shadows, sky, horizon,
+            masks: masks.map(maskForSave),
+        });
     };
 
-    const slider = ({ id, label, help, min, max, step, value, set, parse = (v) => parseInt(v, 10), readout, disabled = false }) => (
+    // The sliders read and write whichever layer is selected: the whole
+    // photo's own state, or the selected mask's offsets.
+    const globals = { temperature, tint, exposure, black, highlights, shadows };
+    const globalSetters = {
+        temperature: setTemperature, tint: setTint, exposure: setExposure,
+        black: setBlack, highlights: setHighlights, shadows: setShadows,
+    };
+    const adjustment = (key) => (activeMask
+        ? { value: activeMask[key] || 0, set: (v) => updateMask(activeMask.id, m => ({ ...m, [key]: v })) }
+        : { value: globals[key], set: globalSetters[key] });
+
+    const selectedShape = activeMask && activeShape !== null ? activeMask.shapes[activeShape] : null;
+    const featherValue = selectedShape ? (selectedShape.feather || 0) : drawFeather;
+    const setFeather = (v) => {
+        setDrawFeather(v);
+        if (selectedShape) setShape(activeMask.id, activeShape, { ...selectedShape, feather: v });
+    };
+    const rangeMin = activeMask?.range ? activeMask.range.min : 0;
+    const rangeMax = activeMask?.range ? activeMask.range.max : 100;
+    // Pushing one end of the range past the other drags the other along.
+    const setRange = (min, max) => updateMask(activeMask.id, m => ({ ...m, range: normalizeRange(min, max) }));
+
+    const slider = ({ id, label, help, min, max, step, value, set, parse = (v) => parseInt(v, 10), readout, disabled = false, hold = 'tone' }) => (
         <div className="edit-slider-row">
             <span className="edit-slider-label">
                 <label htmlFor={id}>{label}</label>
@@ -945,12 +1327,45 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
                 step={step}
                 value={value}
                 disabled={isBusy || disabled}
+                onPointerDown={() => setSliderHold(hold)}
                 onChange={(e) => set(parse(e.target.value))}
             />
             <span className="edit-slider-value">{readout}</span>
         </div>
     );
     const signed = (v) => `${v > 0 ? '+' : ''}${v}`;
+
+    const viewToggle = (
+        <div className="edit-view-toggle" role="group" aria-label="Preview">
+            <button
+                type="button"
+                className={!viewCropped ? 'active' : ''}
+                aria-pressed={!viewCropped}
+                disabled={!cropped || !image}
+                onClick={() => { cancelCropViewTimer(); setShowCropped(false); }}
+                title="Show the whole photo, with the crop as a box you can move and resize"
+            >
+                Full
+            </button>
+            <button
+                type="button"
+                className={viewCropped ? 'active' : ''}
+                aria-pressed={viewCropped}
+                disabled={!cropped || !image}
+                onClick={() => { cancelCropViewTimer(); setShowCropped(true); }}
+                title="Show only the cropped photo, filling the preview"
+            >
+                Cropped
+            </button>
+        </div>
+    );
+
+    const temperatureSlider = adjustment('temperature');
+    const tintSlider = adjustment('tint');
+    const exposureSlider = adjustment('exposure');
+    const blackSlider = adjustment('black');
+    const highlightsSlider = adjustment('highlights');
+    const shadowsSlider = adjustment('shadows');
 
     // The editor takes the place of the photo and its controls rather than
     // floating over them, so the preview is as large as the photo was and the
@@ -962,9 +1377,20 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
                     Editing <span className="edit-workspace-name">{photoName}</span>
                 </h2>
                 <span className="edit-workspace-hint">
-                    Hover a <strong>?</strong> to learn what a control does. Drag on the full photo to
-                    crop, or drag the cropped photo to reframe it; scroll to zoom, and middle-drag or
-                    hold Space to pan.
+                    {activeMask ? (
+                        <>
+                            Drag on the photo to draw a shape; drag the selected shape to move it, or a
+                            corner to resize. <strong>Alt</strong> draws the other kind, <strong>Shift</strong> a
+                            circle, <strong>Delete</strong> removes the selected shape. Scroll to zoom; middle-drag
+                            or hold Space to pan.
+                        </>
+                    ) : (
+                        <>
+                            Hover a <strong>?</strong> to learn what a control does. Drag on the full photo to
+                            crop, or drag the cropped photo to reframe it; scroll to zoom, and middle-drag or
+                            hold Space to pan.
+                        </>
+                    )}
                 </span>
                 {zoom > 1 && (
                     <button
@@ -983,7 +1409,7 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
                     <p className="edit-preview-message">Could not load this photo for editing.</p>
                 ) : (
                     <div
-                        className={`edit-canvas-frame ${picking ? 'picking' : ''} ${sizes.display ? 'sized' : ''} ${viewCropped ? 'cropped-view' : ''} ${zoom > 1 ? 'zoomed' : ''}`}
+                        className={`edit-canvas-frame ${picking ? 'picking' : ''} ${sizes.display ? 'sized' : ''} ${viewCropped ? 'cropped-view' : ''} ${zoom > 1 ? 'zoomed' : ''} ${activeMask ? 'masking' : ''}`}
                         ref={frameRef}
                         onPointerDown={handlePointerDown}
                         // Middle-dragging pans; without this the browser starts autoscroll.
@@ -1004,7 +1430,21 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
                                 <span className="edit-horizon-label">horizon</span>
                             </div>
                         )}
-                        {image && !viewCropped && (
+                        {image && !viewCropped && (activeMask ? (
+                            // While a mask is being drawn the crop is only a
+                            // reminder of the framing; drags go to the mask.
+                            cropped && (
+                                <div
+                                    className="edit-crop-box passive"
+                                    style={{
+                                        left: `${box.x * 100}%`,
+                                        top: `${box.y * 100}%`,
+                                        width: `${box.w * 100}%`,
+                                        height: `${box.h * 100}%`,
+                                    }}
+                                />
+                            )
+                        ) : (
                             <div
                                 className={`edit-crop-box ${cropped ? '' : 'full-frame'}`}
                                 data-crop-box="true"
@@ -1020,15 +1460,89 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
                                 <span className="edit-crop-handle sw" data-handle="sw" />
                                 <span className="edit-crop-handle se" data-handle="se" />
                             </div>
-                        )}
+                        ))}
+                        {image && activeMask && activeMask.shapes.map((s, i) => {
+                            // The outline is the shape's outer edge; the dashed
+                            // core inside it is where it reaches full strength.
+                            const core = clamp01((s.feather || 0) / 100);
+                            const selected = i === activeShape;
+                            return (
+                                <div
+                                    key={i}
+                                    className={`edit-mask-shape ${s.kind === 'rect' ? 'rect' : 'ellipse'} ${s.subtract ? 'subtract' : ''} ${selected ? 'selected' : ''}`}
+                                    data-shape-index={i}
+                                    style={{
+                                        left: `${((s.x - region.x) / region.w) * 100}%`,
+                                        top: `${((s.y - region.y) / region.h) * 100}%`,
+                                        width: `${(s.w / region.w) * 100}%`,
+                                        height: `${(s.h / region.h) * 100}%`,
+                                    }}
+                                >
+                                    {core > 0 && core < 1 && (
+                                        <span
+                                            className="edit-mask-core"
+                                            style={{
+                                                left: `${core * 50}%`,
+                                                top: `${core * 50}%`,
+                                                width: `${(1 - core) * 100}%`,
+                                                height: `${(1 - core) * 100}%`,
+                                            }}
+                                        />
+                                    )}
+                                    {selected && ['nw', 'ne', 'sw', 'se'].map(corner => (
+                                        <span key={corner} className={`edit-mask-handle ${corner}`}
+                                            data-shape-handle={corner} data-shape-index={i} />
+                                    ))}
+                                </div>
+                            );
+                        })}
                         {!image && <p className="edit-preview-message">Loading preview…</p>}
                     </div>
                 )}
             </div>
 
             <div className="edit-panel">
+                <div className="edit-layers" role="group" aria-label="Layers">
+                    <div className="edit-group-heading">
+                        <h3 className="edit-group-title">Adjust</h3>
+                        <HelpTip label="layers">{EDIT_HELP.layers}</HelpTip>
+                    </div>
+                    <button
+                        type="button"
+                        className={`edit-layer-tab ${activeMask ? '' : 'active'}`}
+                        aria-pressed={!activeMask}
+                        onClick={() => selectLayer(null)}
+                        disabled={isBusy}
+                    >
+                        Whole photo
+                    </button>
+                    {masks.map(m => (
+                        <button
+                            key={m.id}
+                            type="button"
+                            className={`edit-layer-tab mask ${activeMaskId === m.id ? 'active' : ''} ${m.hidden ? 'off' : ''} ${maskAdjusts(m) ? 'adjusted' : ''}`}
+                            aria-pressed={activeMaskId === m.id}
+                            onClick={() => selectLayer(m.id)}
+                            disabled={isBusy}
+                            title={m.hidden ? 'This mask is switched off' : undefined}
+                        >
+                            <span className="edit-layer-swatch" aria-hidden="true" />
+                            {m.name || 'Mask'}
+                        </button>
+                    ))}
+                    <button
+                        type="button"
+                        className="edit-layer-add"
+                        onClick={addMask}
+                        disabled={isBusy || !image || masks.length >= MAX_MASKS}
+                        title={masks.length >= MAX_MASKS ? `At most ${MAX_MASKS} masks` : 'Add a mask: a part of the photo with its own adjustments'}
+                    >
+                        + Add mask
+                    </button>
+                </div>
+
                 <div className="edit-controls">
-                    <section className="edit-column" aria-label="Colour and crop">
+                    <section className="edit-column" aria-label={activeMask ? 'Colour and mask' : 'Colour and crop'}>
                         <div className="edit-group-row">
                             <div className="edit-group-heading">
                                 <h3 className="edit-group-title">Colour</h3>
@@ -1049,76 +1563,174 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
                         </div>
                         {slider({
                             id: 'edit-temperature', label: 'Temperature', help: EDIT_HELP.temperature,
-                            min: -100, max: 100, step: 1, value: temperature, set: setTemperature,
-                            readout: signed(temperature),
+                            min: -100, max: 100, step: 1, ...temperatureSlider,
+                            readout: signed(temperatureSlider.value),
                         })}
                         {slider({
                             id: 'edit-tint', label: 'Tint', help: EDIT_HELP.tint,
-                            min: -100, max: 100, step: 1, value: tint, set: setTint,
-                            readout: signed(tint),
+                            min: -100, max: 100, step: 1, ...tintSlider,
+                            readout: signed(tintSlider.value),
                         })}
 
-                        <div className="edit-group-row">
-                            <div className="edit-group-heading">
-                                <h3 className="edit-group-title">Crop</h3>
-                            </div>
-                            <span className="edit-crop-summary">{cropped ? cropLabel : 'full frame'}</span>
-                        </div>
-                        <div className="edit-crop-row">
-                            <div className="edit-aspect-controls">
-                                <label className="edit-aspect-lock" htmlFor="edit-aspect-lock">
-                                    <input
-                                        id="edit-aspect-lock"
-                                        type="checkbox"
-                                        checked={aspectLock}
-                                        disabled={isBusy || !image}
-                                        onChange={(e) => applyAspect(e.target.checked, aspectPreset)}
-                                    />
-                                    Lock ratio
-                                </label>
-                                <select
-                                    className="modal-input edit-aspect-select"
-                                    aria-label="Crop aspect ratio"
-                                    value={aspectPreset}
-                                    disabled={isBusy || !image || !aspectLock}
-                                    onChange={(e) => applyAspect(true, e.target.value)}
-                                >
-                                    {ASPECT_PRESETS.map(preset => (
-                                        <option key={preset.value} value={preset.value}>{preset.label}</option>
-                                    ))}
-                                </select>
-                                <div className="edit-view-toggle" role="group" aria-label="Preview">
-                                    <button
-                                        type="button"
-                                        className={!viewCropped ? 'active' : ''}
-                                        aria-pressed={!viewCropped}
-                                        disabled={!cropped || !image}
-                                        onClick={() => { cancelCropViewTimer(); setShowCropped(false); }}
-                                        title="Show the whole photo, with the crop as a box you can move and resize"
-                                    >
-                                        Full
-                                    </button>
-                                    <button
-                                        type="button"
-                                        className={viewCropped ? 'active' : ''}
-                                        aria-pressed={viewCropped}
-                                        disabled={!cropped || !image}
-                                        onClick={() => { cancelCropViewTimer(); setShowCropped(true); }}
-                                        title="Show only the cropped photo, filling the preview"
-                                    >
-                                        Cropped
-                                    </button>
+                        {activeMask ? (
+                            <>
+                                <div className="edit-group-row">
+                                    <div className="edit-group-heading edit-mask-heading">
+                                        <input
+                                            type="text"
+                                            className="edit-mask-name"
+                                            aria-label="Mask name"
+                                            value={activeMask.name}
+                                            maxLength={60}
+                                            disabled={isBusy}
+                                            onChange={(e) => updateMask(activeMask.id, m => ({ ...m, name: e.target.value }))}
+                                        />
+                                        <HelpTip label="the mask">{EDIT_HELP.mask}</HelpTip>
+                                    </div>
+                                    <div className="edit-group-heading">
+                                        <label className="edit-aspect-lock" htmlFor="edit-mask-enabled">
+                                            <input
+                                                id="edit-mask-enabled"
+                                                type="checkbox"
+                                                checked={!activeMask.hidden}
+                                                disabled={isBusy}
+                                                onChange={(e) => updateMask(activeMask.id, m => ({ ...m, hidden: !e.target.checked }))}
+                                            />
+                                            Enabled
+                                        </label>
+                                        <button
+                                            type="button"
+                                            className="modal-button modal-button-cancel edit-small-button"
+                                            onClick={() => deleteMask(activeMask.id)}
+                                            disabled={isBusy}
+                                        >
+                                            Delete mask
+                                        </button>
+                                    </div>
                                 </div>
-                            </div>
-                        </div>
-                        <p className="modal-hint edit-hint">
-                            Drag on the photo to draw a crop, drag inside it to move, or drag a corner
-                            to resize; click once outside the box to clear it. A new crop then fills the
-                            preview, where dragging slides the photo about under it; <strong>Full</strong>
-                            goes back to the whole photo for tweaks, and stays there until you
-                            press <strong>Cropped</strong>. A locked ratio holds every drag at one shape,
-                            and presets follow the photo, so 3:2 stays upright on a portrait shot.
-                        </p>
+                                <div className="edit-mask-row">
+                                    <div className="edit-view-toggle" role="group" aria-label="Shape">
+                                        <button type="button" className={maskTool === 'ellipse' ? 'active' : ''}
+                                            aria-pressed={maskTool === 'ellipse'} onClick={() => setMaskTool('ellipse')}>
+                                            Ellipse
+                                        </button>
+                                        <button type="button" className={maskTool === 'rect' ? 'active' : ''}
+                                            aria-pressed={maskTool === 'rect'} onClick={() => setMaskTool('rect')}>
+                                            Rectangle
+                                        </button>
+                                    </div>
+                                    <div className="edit-view-toggle" role="group" aria-label="Draw mode">
+                                        <button type="button" className={!maskSubtract ? 'active' : ''}
+                                            aria-pressed={!maskSubtract} onClick={() => setMaskSubtract(false)}>
+                                            Add
+                                        </button>
+                                        <button type="button" className={maskSubtract ? 'active' : ''}
+                                            aria-pressed={maskSubtract} onClick={() => setMaskSubtract(true)}>
+                                            Subtract
+                                        </button>
+                                    </div>
+                                    <HelpTip label="drawing shapes">{EDIT_HELP.shapes}</HelpTip>
+                                    {selectedShape && (
+                                        <button
+                                            type="button"
+                                            className="modal-button modal-button-cancel edit-small-button"
+                                            onClick={() => removeShape(activeMask.id, activeShape)}
+                                            disabled={isBusy}
+                                        >
+                                            Remove shape
+                                        </button>
+                                    )}
+                                </div>
+                                <div className="edit-mask-row">
+                                    <span className="edit-group-heading">
+                                        <label className="edit-aspect-lock" htmlFor="edit-mask-invert">
+                                            <input
+                                                id="edit-mask-invert"
+                                                type="checkbox"
+                                                checked={Boolean(activeMask.invert)}
+                                                disabled={isBusy}
+                                                onChange={(e) => updateMask(activeMask.id, m => ({ ...m, invert: e.target.checked }))}
+                                            />
+                                            Invert
+                                        </label>
+                                        <HelpTip label="Invert">{EDIT_HELP.invert}</HelpTip>
+                                    </span>
+                                    <span className="edit-group-heading">
+                                        <label className="edit-aspect-lock" htmlFor="edit-mask-overlay">
+                                            <input
+                                                id="edit-mask-overlay"
+                                                type="checkbox"
+                                                checked={showOverlay}
+                                                onChange={(e) => setShowOverlay(e.target.checked)}
+                                            />
+                                            Show overlay
+                                        </label>
+                                        <HelpTip label="the overlay">{EDIT_HELP.overlay}</HelpTip>
+                                    </span>
+                                    {cropped && viewToggle}
+                                </div>
+                                {slider({
+                                    id: 'edit-mask-feather', label: 'Feather', help: EDIT_HELP.feather,
+                                    min: 0, max: 100, step: 1, value: featherValue, set: setFeather, hold: 'mask',
+                                    readout: featherValue === 0 ? 'hard' : `${featherValue}%`,
+                                })}
+                                {slider({
+                                    id: 'edit-mask-darkest', label: 'Darkest', help: EDIT_HELP.darkest,
+                                    min: 0, max: 100, step: 1, value: rangeMin, hold: 'mask',
+                                    set: (v) => setRange(v, Math.max(v, rangeMax)),
+                                    readout: rangeMin === 0 ? 'black' : `${rangeMin}%`,
+                                })}
+                                {slider({
+                                    id: 'edit-mask-brightest', label: 'Brightest', help: EDIT_HELP.brightest,
+                                    min: 0, max: 100, step: 1, value: rangeMax, hold: 'mask',
+                                    set: (v) => setRange(Math.min(v, rangeMin), v),
+                                    readout: rangeMax === 100 ? 'white' : `${rangeMax}%`,
+                                })}
+                            </>
+                        ) : (
+                            <>
+                                <div className="edit-group-row">
+                                    <div className="edit-group-heading">
+                                        <h3 className="edit-group-title">Crop</h3>
+                                    </div>
+                                    <span className="edit-crop-summary">{cropped ? cropLabel : 'full frame'}</span>
+                                </div>
+                                <div className="edit-crop-row">
+                                    <div className="edit-aspect-controls">
+                                        <label className="edit-aspect-lock" htmlFor="edit-aspect-lock">
+                                            <input
+                                                id="edit-aspect-lock"
+                                                type="checkbox"
+                                                checked={aspectLock}
+                                                disabled={isBusy || !image}
+                                                onChange={(e) => applyAspect(e.target.checked, aspectPreset)}
+                                            />
+                                            Lock ratio
+                                        </label>
+                                        <select
+                                            className="modal-input edit-aspect-select"
+                                            aria-label="Crop aspect ratio"
+                                            value={aspectPreset}
+                                            disabled={isBusy || !image || !aspectLock}
+                                            onChange={(e) => applyAspect(true, e.target.value)}
+                                        >
+                                            {ASPECT_PRESETS.map(preset => (
+                                                <option key={preset.value} value={preset.value}>{preset.label}</option>
+                                            ))}
+                                        </select>
+                                        {viewToggle}
+                                    </div>
+                                </div>
+                                <p className="modal-hint edit-hint">
+                                    Drag on the photo to draw a crop, drag inside it to move, or drag a corner
+                                    to resize; click once outside the box to clear it. A new crop then fills the
+                                    preview, where dragging slides the photo about under it; <strong>Full</strong>
+                                    goes back to the whole photo for tweaks, and stays there until you
+                                    press <strong>Cropped</strong>. A locked ratio holds every drag at one shape,
+                                    and presets follow the photo, so 3:2 stays upright on a portrait shot.
+                                </p>
+                            </>
+                        )}
                     </section>
 
                     <section className="edit-column" aria-label="Tone">
@@ -1127,37 +1739,51 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
                                 <h3 className="edit-group-title">Tone</h3>
                                 <HelpTip label="the tone controls">{EDIT_HELP.tone}</HelpTip>
                             </div>
+                            {activeMask && (
+                                <span className="edit-layer-note">added to the whole photo inside {activeMask.name || 'this mask'}</span>
+                            )}
                         </div>
                         {slider({
                             id: 'edit-exposure', label: 'Exposure', help: EDIT_HELP.exposure,
-                            min: -EXPOSURE_RANGE, max: EXPOSURE_RANGE, step: 0.05, value: exposure, set: setExposure,
-                            parse: parseFloat, readout: `${exposure > 0 ? '+' : ''}${exposure.toFixed(2)} EV`,
+                            min: -EXPOSURE_RANGE, max: EXPOSURE_RANGE, step: 0.05, ...exposureSlider,
+                            parse: parseFloat, readout: `${exposureSlider.value > 0 ? '+' : ''}${exposureSlider.value.toFixed(2)} EV`,
                         })}
                         {slider({
                             id: 'edit-black', label: 'Black level', help: EDIT_HELP.black,
-                            min: -100, max: 100, step: 1, value: black, set: setBlack,
-                            readout: signed(black),
+                            min: -100, max: 100, step: 1, ...blackSlider,
+                            readout: signed(blackSlider.value),
                         })}
                         {slider({
                             id: 'edit-highlights', label: 'Highlights', help: EDIT_HELP.highlights,
-                            min: -100, max: 100, step: 1, value: highlights, set: setHighlights,
-                            readout: signed(highlights),
+                            min: -100, max: 100, step: 1, ...highlightsSlider,
+                            readout: signed(highlightsSlider.value),
                         })}
                         {slider({
+                            // A mask can take the whole photo's shadow lift
+                            // back off as well as add to it.
                             id: 'edit-shadows', label: 'Shadows', help: EDIT_HELP.shadows,
-                            min: 0, max: 100, step: 1, value: shadows, set: setShadows,
-                            readout: shadows === 0 ? 'off' : `+${shadows}`,
+                            min: activeMask ? -100 : 0, max: 100, step: 1, ...shadowsSlider,
+                            readout: shadowsSlider.value === 0 ? 'off' : signed(shadowsSlider.value),
                         })}
-                        {slider({
-                            id: 'edit-sky', label: 'Sky', help: EDIT_HELP.sky,
-                            min: 0, max: 100, step: 1, value: sky, set: setSky,
-                            readout: sky === 0 ? 'off' : `-${skyPullStops(sky).toFixed(2)} EV`,
-                        })}
-                        {slider({
-                            id: 'edit-horizon', label: 'Horizon', help: EDIT_HELP.horizon,
-                            min: HORIZON_MIN_PERCENT, max: 100, step: 1, value: horizon, set: setHorizon,
-                            readout: horizon >= 100 ? 'whole frame' : `${horizon}%`, disabled: sky === 0,
-                        })}
+                        {activeMask ? (
+                            <p className="modal-hint edit-hint">
+                                Sky and Horizon belong to the whole photo; inside a mask they apply as they
+                                do everywhere else.
+                            </p>
+                        ) : (
+                            <>
+                                {slider({
+                                    id: 'edit-sky', label: 'Sky', help: EDIT_HELP.sky,
+                                    min: 0, max: 100, step: 1, value: sky, set: setSky,
+                                    readout: sky === 0 ? 'off' : `-${skyPullStops(sky).toFixed(2)} EV`,
+                                })}
+                                {slider({
+                                    id: 'edit-horizon', label: 'Horizon', help: EDIT_HELP.horizon,
+                                    min: HORIZON_MIN_PERCENT, max: 100, step: 1, value: horizon, set: setHorizon,
+                                    readout: horizon >= 100 ? 'whole frame' : `${horizon}%`, disabled: sky === 0,
+                                })}
+                            </>
+                        )}
                     </section>
                 </div>
 
@@ -1184,6 +1810,8 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
                             setShadows(0);
                             setSky(0);
                             setHorizon(DEFAULT_HORIZON_PERCENT);
+                            setMasks([]);
+                            selectLayer(null);
                             setPicking(false);
                         }}
                         disabled={isBusy}

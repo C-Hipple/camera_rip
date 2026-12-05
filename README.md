@@ -10,7 +10,7 @@ A web-based application for importing photos from your camera's SD card, reviewi
 - **Pin & Compare**: Pin one photo to compare side-by-side with others
 - **Find Blurry Photos**: Scan a session for shots with nothing in focus and mark them for deletion, ready to review before anything is deleted
 - **Scenes**: Photos shot moments apart, like the frames of a burst, are bracketed together under the film strip; select the best one and one keypress marks the rest of the scene for deletion
-- **Non-Destructive Editing**: Crop and adjust exposure and black level; the untouched original is kept in an `unedited/` folder and can be restored or compared side-by-side at any time
+- **Non-Destructive Editing**: Crop and adjust white balance, exposure, black level, highlights, shadows and a graduated sky pull, over the whole photo or through masks you draw on part of it (brighten the bird, leave the background as shot); the untouched original is kept in an `unedited/` folder and can be restored or compared side-by-side at any time
 - **Batch Export**: Copy selected JPEGs to an export folder
 - **Raw File Export**: Copy corresponding raw files (Canon CR3, Olympus ORF) directly from SD card for selected photos
 - **Export Status Tracking**: Track how many raw files have been exported vs. how many are missing
@@ -184,6 +184,29 @@ is never marked.
    applies the same maths the saved file will, so what you see is what you get
 5. Click **Apply Edit**
 
+#### Masks: adjusting part of the photo
+
+The tabs above the sliders say what they adjust: **Whole photo**, or a mask.
+
+1. Click **+ Add mask**, then drag on the photo to draw an ellipse round the bird
+   (or pick **Rectangle**). The red overlay shows what the mask covers; the solid
+   outline is its outer edge and the dashed line inside is where it reaches full
+   strength, set by **Feather**
+2. Add more shapes to grow it, or switch to **Subtract** (or hold Alt) to cut one
+   out; Shift draws a circle. Click a shape to select it, drag it to move it, drag
+   a corner to resize it, and press Delete to remove it
+3. Against a bright sky, pull **Brightest** down until the overlay leaves the sky
+   and stays on the bird — no halo. **Darkest** does the same for dark branches
+4. Move the sliders. A mask's sliders add to the whole photo's, and only where the
+   mask covers: Exposure +0.5 makes the bird half a stop brighter than the rest,
+   and outside the mask nothing changes at all
+5. **Invert** flips the mask to everything but your shapes. To keep the background
+   exactly as shot while the whole photo is lifted for the bird, draw round the
+   bird, invert, and take the same exposure back off
+
+Up to 8 masks stack in order, the later one winning where they overlap. Sky and
+Horizon stay whole-photo settings.
+
 The first edit copies the untouched original to
 `~/Pictures/photos/[timestamp]/unedited/`, and every later edit re-renders from
 that copy, so adjustments never compound — reopening the editor brings back the
@@ -254,9 +277,12 @@ stdin/stdout:
 | `revert_edit` | Restores the original |
 
 The settings are the editor's own: `exposure`, `highlights`, `shadows`, `sky`,
-`horizon`, `black`, `temperature`, `tint` and `crop`. The server hands the agent
+`horizon`, `black`, `temperature`, `tint`, `crop` and `masks` (shapes, feather,
+invert, tone range and their own sliders). The server hands the agent
 a short recipe for a clipped sky (highlights first, then the sky pull, then a
-shadow lift for the subject) and the numbers to check it against. Highlights
+shadow lift for the subject) and one for lifting the bird with a mask, and
+`preview_edit` reports each mask's coverage with before/after statistics of the
+pixels it covers, so the agent can check the bird moved and the rest did not. Highlights
 already at 255 in the camera JPEG have no detail left; the agent can roll them
 off to a smooth tone, but not invent texture.
 
@@ -273,7 +299,7 @@ edit an agent saved.
 - **`h`**: Pin/unpin current photo for comparison
 - **`d`**: Mark/unmark current photo for deletion
 - **`o`**: With the current photo selected, mark/unmark the rest of its scene for deletion
-- **`e`**: Edit current photo (crop, exposure, black level)
+- **`e`**: Edit current photo (crop, colour, tone, masks)
 - **`c`**: Compare an edited photo against its original
 - **`f`**: Toggle fullscreen
 - **`Esc`**: Exit fullscreen, or clear the pinned/compared photo

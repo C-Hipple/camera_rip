@@ -307,13 +307,220 @@
 }
 
 /* In the cropped view a drag slides the photo under the crop, so the pointer
-   is a hand rather than the crosshair, unless the grey picker is armed. */
-.edit-canvas-frame.cropped-view:not(.picking) {
+   is a hand rather than the crosshair, unless the grey picker is armed or a
+   mask is selected, when a drag draws a shape instead. */
+.edit-canvas-frame.cropped-view:not(.picking):not(.masking) {
     cursor: grab;
 }
 
-.edit-canvas-frame.cropped-view:not(.picking):active {
+.edit-canvas-frame.cropped-view:not(.picking):not(.masking):active {
     cursor: grabbing;
+}
+
+/* While a mask is selected the crop is only a reminder of the framing: it
+   dims what will be cut away but leaves every drag to the mask. */
+.edit-crop-box.passive {
+    pointer-events: none;
+    border-style: dashed;
+    box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.35);
+}
+
+/* A mask shape: its outline is the outer edge, beyond which nothing moves.
+   Aqua adds to the mask, red cuts out of it. The outline is drawn the same
+   width at any zoom. */
+.edit-mask-shape {
+    position: absolute;
+    box-sizing: border-box;
+    border: calc(1.5px / var(--edit-zoom, 1)) solid #8ec07c;
+    /* Gruvbox Aqua */
+    box-shadow: 0 0 0 calc(1px / var(--edit-zoom, 1)) rgba(0, 0, 0, 0.45);
+    cursor: pointer;
+}
+
+.edit-mask-shape.ellipse {
+    border-radius: 50%;
+}
+
+.edit-mask-shape.subtract {
+    border-color: #fb4934;
+    /* Gruvbox Red */
+    border-style: dashed;
+}
+
+.edit-mask-shape.selected {
+    border-width: calc(2px / var(--edit-zoom, 1));
+    cursor: move;
+}
+
+/* Where the feather ends and the shape reaches full strength. */
+.edit-mask-core {
+    position: absolute;
+    box-sizing: border-box;
+    border: calc(1px / var(--edit-zoom, 1)) dashed rgba(142, 192, 124, 0.75);
+    border-radius: inherit;
+    pointer-events: none;
+}
+
+.edit-mask-shape.subtract .edit-mask-core {
+    border-color: rgba(251, 73, 52, 0.75);
+}
+
+.edit-mask-handle {
+    position: absolute;
+    width: 12px;
+    height: 12px;
+    background-color: #8ec07c;
+    border: 1px solid #282828;
+    border-radius: 50%;
+    transform: scale(calc(1 / var(--edit-zoom, 1)));
+}
+
+.edit-mask-shape.subtract .edit-mask-handle {
+    background-color: #fb4934;
+}
+
+.edit-mask-handle.nw {
+    top: -6px;
+    left: -6px;
+    cursor: nwse-resize;
+}
+
+.edit-mask-handle.ne {
+    top: -6px;
+    right: -6px;
+    cursor: nesw-resize;
+}
+
+.edit-mask-handle.sw {
+    bottom: -6px;
+    left: -6px;
+    cursor: nesw-resize;
+}
+
+.edit-mask-handle.se {
+    bottom: -6px;
+    right: -6px;
+    cursor: nwse-resize;
+}
+
+/* The layer tabs across the top of the panel: the whole photo, each mask,
+   and the button that adds one. The selected tab is what the sliders move. */
+.edit-layers {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 10px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid #3c3836;
+}
+
+.edit-layers .edit-group-heading {
+    margin-right: 6px;
+}
+
+.edit-layers .edit-group-title {
+    margin: 0;
+}
+
+.edit-layer-tab,
+.edit-layer-add {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 12px;
+    font-size: 0.85rem;
+    border-radius: 14px;
+    border: 1px solid #665c54;
+    background-color: #3c3836;
+    color: #ebdbb2;
+    cursor: pointer;
+}
+
+.edit-layer-tab:hover,
+.edit-layer-add:hover:not(:disabled) {
+    background-color: #504945;
+}
+
+.edit-layer-tab.active {
+    background-color: #d79921;
+    /* Gruvbox Yellow */
+    border-color: #d79921;
+    color: #282828;
+}
+
+/* A mask that is switched off reads as struck through. */
+.edit-layer-tab.off {
+    text-decoration: line-through;
+    opacity: 0.7;
+}
+
+/* The dot is filled once the mask actually adjusts something. */
+.edit-layer-swatch {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    border: 1px solid currentColor;
+    box-sizing: border-box;
+}
+
+.edit-layer-tab.adjusted .edit-layer-swatch {
+    background-color: #8ec07c;
+    border-color: #8ec07c;
+}
+
+.edit-layer-tab.active.adjusted .edit-layer-swatch {
+    background-color: #282828;
+    border-color: #282828;
+}
+
+.edit-layer-add {
+    border-style: dashed;
+    background-color: transparent;
+    color: #8ec07c;
+}
+
+.edit-layer-add:disabled {
+    cursor: not-allowed;
+    opacity: 0.45;
+}
+
+.edit-layer-note {
+    color: #7c6f64;
+    font-size: 0.75rem;
+    text-align: right;
+}
+
+/* The mask's name sits where a group title would, as an editable field. */
+.edit-mask-name {
+    width: 160px;
+    padding: 3px 6px;
+    font-size: 0.85rem;
+    font-weight: bold;
+    color: #ebdbb2;
+    background-color: #282828;
+    border: 1px solid #504945;
+    border-radius: 4px;
+}
+
+.edit-mask-name:focus {
+    outline: none;
+    border-color: #d79921;
+}
+
+.edit-mask-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    margin-bottom: 8px;
+}
+
+.edit-small-button {
+    padding: 3px 10px;
+    font-size: 0.8rem;
+    font-weight: normal;
+    white-space: nowrap;
 }
 
 /* Full / Cropped: a two-way switch beside the ratio lock, greyed out until

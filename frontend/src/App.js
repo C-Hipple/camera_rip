@@ -1063,10 +1063,10 @@ function App() {
         setIsUploadingToGallery(false);
     };
 
-    // Apply the editor's crop, tone and sky-balance adjustments to the photo. The
+    // Apply the editor's crop, tone, sky-balance and mask adjustments to the photo. The
     // backend renders from the pristine original every time, so re-editing
     // never compounds: whatever the sliders say is what the photo becomes.
-    const handleApplyEdit = async ({ crop, temperature, tint, exposure, black, highlights, shadows, sky, horizon }) => {
+    const handleApplyEdit = async ({ crop, temperature, tint, exposure, black, highlights, shadows, sky, horizon, masks }) => {
         const filename = editPhoto;
         if (!filename) return;
         setIsSavingEdit(true);
@@ -1077,7 +1077,8 @@ function App() {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     directory: currentDirectory, photo: filename,
-                    crop, temperature, tint, exposure, black, highlights, shadows, sky, horizon
+                    crop, temperature, tint, exposure, black, highlights, shadows, sky, horizon,
+                    masks: masks || []
                 })
             });
             const data = await response.json().catch(() => ({}));
@@ -1509,7 +1510,7 @@ function App() {
                                 onClick={() => openEditor(currentPhotoName)}
                                 disabled={!canEditCurrent || isSavingEdit}
                                 className={`edit-photo-button ${isEdited ? 'edited' : ''}`}
-                                title={canEditCurrent ? 'Crop, white balance, exposure and sky balance (e)' : 'RAW files cannot be edited'}>
+                                title={canEditCurrent ? 'Crop, white balance, exposure, sky balance and masks (e)' : 'RAW files cannot be edited'}>
                                 Edit<kbd aria-hidden="true">e</kbd>{isEdited && <span className="button-mark">✎</span>}
                             </button>
                             {canUploadToGallery && (
@@ -2088,7 +2089,7 @@ function App() {
                                 onClick={() => openEditor(currentPhotoName)}
                                 disabled={!canEditCurrent || isSavingEdit}
                                 className={`edit-photo-button ${isEdited ? 'edited' : ''}`}
-                                title={canEditCurrent ? 'Crop, white balance, exposure and sky balance (e)' : 'RAW files cannot be edited'}
+                                title={canEditCurrent ? 'Crop, white balance, exposure, sky balance and masks (e)' : 'RAW files cannot be edited'}
                             >
                                 Edit<kbd aria-hidden="true">e</kbd>{isEdited && <span className="button-mark">✎</span>}
                             </button>

@@ -1,7 +1,8 @@
 package main
 
 // Non-destructive photo editing: crop, white balance, exposure, black level,
-// highlight recovery, shadow lift and a graduated sky pull.
+// highlight recovery, shadow lift and a graduated sky pull, over the whole
+// photo and, through masks (masks.go), over a part of it.
 //
 // The pristine original is copied into an "unedited" subfolder of the session
 // the first time a photo is edited, and every render starts from that copy, so
@@ -112,16 +113,17 @@ type cropRect struct {
 
 // photoEdit is the full set of adjustments applied to one photo.
 type photoEdit struct {
-	Crop        *cropRect `json:"crop,omitempty"`
-	Temperature float64   `json:"temperature"` // -100 cools the photo, +100 warms it
-	Tint        float64   `json:"tint"`        // -100 towards green, +100 towards magenta
-	Exposure    float64   `json:"exposure"`    // stops, negative darkens
-	Black       float64   `json:"black"`       // -100 lifts shadows, +100 crushes them
-	Highlights  float64   `json:"highlights"`  // -100 rolls highlights off, +100 pushes them up
-	Shadows     float64   `json:"shadows"`     // 0-100, how far the shadows are opened up
-	Sky         float64   `json:"sky"`         // 0-100, how hard the top of the frame is pulled down
-	Horizon     float64   `json:"horizon"`     // 0-100, how far down the frame the sky pull reaches
-	EditedAt    string    `json:"edited_at,omitempty"`
+	Crop        *cropRect  `json:"crop,omitempty"`
+	Temperature float64    `json:"temperature"`     // -100 cools the photo, +100 warms it
+	Tint        float64    `json:"tint"`            // -100 towards green, +100 towards magenta
+	Exposure    float64    `json:"exposure"`        // stops, negative darkens
+	Black       float64    `json:"black"`           // -100 lifts shadows, +100 crushes them
+	Highlights  float64    `json:"highlights"`      // -100 rolls highlights off, +100 pushes them up
+	Shadows     float64    `json:"shadows"`         // 0-100, how far the shadows are opened up
+	Sky         float64    `json:"sky"`             // 0-100, how hard the top of the frame is pulled down
+	Horizon     float64    `json:"horizon"`         // 0-100, how far down the frame the sky pull reaches
+	Masks       []editMask `json:"masks,omitempty"` // local adjustments, stacked in order over the whole-photo ones
+	EditedAt    string     `json:"edited_at,omitempty"`
 }
 
 // isIdentity reports whether the edit would leave the photo unchanged, in
@@ -131,6 +133,11 @@ func (e photoEdit) isIdentity() bool {
 		e.Temperature != 0 || e.Tint != 0 ||
 		e.shadowLift() != 0 || e.skyPullStops() != 0 {
 		return false
+	}
+	for _, m := range e.Masks {
+		if m.active() {
+			return false
+		}
 	}
 	return e.Crop == nil || e.Crop.isFull()
 }
@@ -417,28 +424,30 @@ func buildRowLUTs(edit photoEdit, skyPull float64) rowLUTs {
 // coarse gradient would leave across it — and since the gradient is flat above
 // the horizon and gone below the feather, only the rows inside the feather band
 // actually need new ones.
+//
+// img is the whole upright frame: the masks, like the sky gradient, are placed
+// in fractions of it, so this has to run before any crop.
 func applyTone(img *image.RGBA, edit photoEdit) {
 	bounds := img.Bounds()
+	width, height := bounds.Dx(), bounds.Dy()
 	pull := edit.skyPullStops()
 	horizon := edit.horizonPercent()
 
-	base := buildRowLUTs(edit, 0)
-	graded := base
-	gradedFor := -1.0 // the weight `graded` was built at; no weight is negative
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		luts := &base
+	base := newLUTCache(edit)
+	layers := edit.maskLayers()
+	for y := 0; y < height; y++ {
+		rowPull := 0.0
 		if pull != 0 {
-			weight := skyGradient(y-bounds.Min.Y, bounds.Dy(), horizon)
-			if weight > 0 {
-				if weight != gradedFor {
-					graded = buildRowLUTs(edit, pull*weight)
-					gradedFor = weight
-				}
-				luts = &graded
-			}
+			rowPull = pull * skyGradient(y, height, horizon)
 		}
-		start := img.PixOffset(bounds.Min.X, y)
-		applyToneLUT(img.Pix[start:start+bounds.Dx()*4], luts)
+		luts := base.at(rowPull)
+		start := img.PixOffset(bounds.Min.X, bounds.Min.Y+y)
+		row := img.Pix[start : start+width*4]
+		if len(layers) == 0 {
+			applyToneLUT(row, luts)
+			continue
+		}
+		applyMaskedRow(row, luts, layers, rowPull, (float64(y)+0.5)/float64(height), width)
 	}
 }
 
@@ -866,7 +875,7 @@ func validateEdit(photo string, edit photoEdit) error {
 		edit.Sky < 0 || edit.Sky > 100 || edit.Horizon < 0 || edit.Horizon > 100 {
 		return failEdit(http.StatusBadRequest, "Shadow or sky adjustment out of range")
 	}
-	return nil
+	return validateMasks(edit.Masks)
 }
 
 // readOriginal returns the pristine bytes of a photo: the unedited/ backup if
@@ -970,17 +979,18 @@ func editPhotoHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Directory   string    `json:"directory"`
-		Photo       string    `json:"photo"`
-		Crop        *cropRect `json:"crop"`
-		Temperature float64   `json:"temperature"`
-		Tint        float64   `json:"tint"`
-		Exposure    float64   `json:"exposure"`
-		Black       float64   `json:"black"`
-		Highlights  float64   `json:"highlights"`
-		Shadows     float64   `json:"shadows"`
-		Sky         float64   `json:"sky"`
-		Horizon     float64   `json:"horizon"`
+		Directory   string     `json:"directory"`
+		Photo       string     `json:"photo"`
+		Crop        *cropRect  `json:"crop"`
+		Temperature float64    `json:"temperature"`
+		Tint        float64    `json:"tint"`
+		Exposure    float64    `json:"exposure"`
+		Black       float64    `json:"black"`
+		Highlights  float64    `json:"highlights"`
+		Shadows     float64    `json:"shadows"`
+		Sky         float64    `json:"sky"`
+		Horizon     float64    `json:"horizon"`
+		Masks       []editMask `json:"masks"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "Invalid request body")
@@ -1001,6 +1011,7 @@ func editPhotoHandler(w http.ResponseWriter, r *http.Request) {
 		Shadows:     req.Shadows,
 		Sky:         req.Sky,
 		Horizon:     req.Horizon,
+		Masks:       req.Masks,
 	})
 	if err != nil {
 		writeEditFailure(w, err)
