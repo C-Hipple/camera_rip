@@ -4,7 +4,7 @@ import EditModal, {
   buildToneLUT, applyHighlights, applySkyPull, applyShadows,
   whiteBalanceGains, greyPointWhiteBalance, skyGradient, skyPullStops, shadowLift,
   normalizedAspect, fitCropToAspect, rectFromAnchor, previewSizes, skyGradientAt,
-  CROP_VIEW_DELAY_MS, zoomAbout, clampPan, backingZoom,
+  CROP_VIEW_DELAY_MS, zoomAbout, clampPan, backingZoom, slideCrop,
 } from './EditModal';
 
 // The preview canvas has to show what the backend will write, so the table
@@ -500,7 +500,11 @@ describe('zooming the preview', () => {
 // refuse every pointer; this stands in a photo that loads at once.
 describe('with a loaded photo', () => {
   const RealImage = global.Image;
+  const RealPointerEvent = window.PointerEvent;
   beforeEach(() => {
+    // jsdom has no PointerEvent, and the plain Event it falls back on drops
+    // clientX/clientY, which the crop and slide drags are measured in.
+    window.PointerEvent = class extends MouseEvent { };
     global.Image = class {
       constructor() { this.naturalWidth = 4000; this.naturalHeight = 3000; }
       set src(value) { this._src = value; setTimeout(() => this.onload && this.onload(), 0); }
@@ -513,6 +517,7 @@ describe('with a loaded photo', () => {
       () => ({ left: 0, top: 0, width: 400, height: 300, right: 400, bottom: 300, x: 0, y: 0 }));
   });
   afterEach(() => {
+    window.PointerEvent = RealPointerEvent;
     global.Image = RealImage;
     jest.useRealTimers();
     jest.restoreAllMocks();
@@ -549,7 +554,7 @@ describe('with a loaded photo', () => {
     expect(croppedButton).toHaveAttribute('aria-pressed', 'true');
   });
 
-  test('starting another drag before the pause is up cancels the switch', async () => {
+  test('starting another drag before the pause is up cancels the switch and keeps the full view', async () => {
     const { container } = await openLoaded();
     const frame = container.querySelector('.edit-canvas-frame');
     fireEvent.pointerDown(frame, { clientX: 40, clientY: 30 });
@@ -561,9 +566,62 @@ describe('with a loaded photo', () => {
     fireEvent.pointerDown(container.querySelector('.edit-crop-handle.se'), { clientX: 300, clientY: 240 });
     act(() => { jest.advanceTimersByTime(CROP_VIEW_DELAY_MS); });
     expect(container.querySelector('.edit-canvas-frame')).not.toHaveClass('cropped-view');
+    // That second drag tweaked a crop that already existed, so it stays put.
+    fireEvent.pointerUp(window);
+    act(() => { jest.advanceTimersByTime(CROP_VIEW_DELAY_MS * 4); });
+    expect(container.querySelector('.edit-canvas-frame')).not.toHaveClass('cropped-view');
+  });
+
+  test('in the full view, tweaking a crop stays there until Cropped is pressed', async () => {
+    const { container } = await openLoaded();
+    const frame = () => container.querySelector('.edit-canvas-frame');
+    fireEvent.pointerDown(frame(), { clientX: 40, clientY: 30 });
+    fireEvent.pointerMove(window, { clientX: 300, clientY: 240 });
     fireEvent.pointerUp(window);
     act(() => { jest.advanceTimersByTime(CROP_VIEW_DELAY_MS); });
-    expect(container.querySelector('.edit-canvas-frame')).toHaveClass('cropped-view');
+    expect(frame()).toHaveClass('cropped-view');
+
+    fireEvent.click(screen.getByRole('button', { name: /^Full$/ }));
+    expect(frame()).not.toHaveClass('cropped-view');
+    // Move the box, then resize it by a corner: neither leaves the full view.
+    fireEvent.pointerDown(container.querySelector('.edit-crop-box'), { clientX: 150, clientY: 120 });
+    fireEvent.pointerMove(window, { clientX: 130, clientY: 110 });
+    fireEvent.pointerUp(window);
+    fireEvent.pointerDown(container.querySelector('.edit-crop-handle.se'), { clientX: 280, clientY: 230 });
+    fireEvent.pointerMove(window, { clientX: 260, clientY: 220 });
+    fireEvent.pointerUp(window);
+    act(() => { jest.advanceTimersByTime(CROP_VIEW_DELAY_MS * 4); });
+    expect(frame()).not.toHaveClass('cropped-view');
+
+    fireEvent.click(screen.getByRole('button', { name: /^Cropped$/ }));
+    expect(frame()).toHaveClass('cropped-view');
+  });
+
+  test('in the cropped view, dragging the photo slides the crop under it', async () => {
+    const onApply = jest.fn();
+    render(
+      <EditModal isOpen onClose={() => { }} onApply={onApply} onRevert={() => { }}
+        photoName="100_IMG_0001.JPG" directory="session-1"
+        initialEdit={{ crop: { x: 0.25, y: 0.25, w: 0.5, h: 0.5 } }} isEdited isBusy={false} />
+    );
+    await act(async () => { jest.advanceTimersByTime(1); });
+    const frame = document.querySelector('.edit-canvas-frame');
+    expect(frame).toHaveClass('cropped-view');
+
+    // The frame is 400 x 300 on screen: dragging the photo 100 px left and
+    // 30 px down is a quarter and a tenth of the crop, so the crop goes right
+    // by 0.125 of the photo and up by 0.05.
+    fireEvent.pointerDown(frame, { clientX: 200, clientY: 150 });
+    fireEvent.pointerMove(window, { clientX: 100, clientY: 180 });
+    fireEvent.pointerUp(window);
+    expect(frame).toHaveClass('cropped-view');
+
+    fireEvent.click(screen.getByRole('button', { name: /Apply Edit/i }));
+    const { crop } = onApply.mock.calls[0][0];
+    expect(crop.x).toBeCloseTo(0.375, 10);
+    expect(crop.y).toBeCloseTo(0.2, 10);
+    expect(crop.w).toBe(0.5);
+    expect(crop.h).toBe(0.5);
   });
 
   test('the mouse wheel zooms the preview, and Fit puts it back', async () => {
@@ -580,4 +638,13 @@ describe('with a loaded photo', () => {
     fireEvent.click(screen.getByRole('button', { name: /Fit/ }));
     expect(container.querySelector('.edit-canvas-frame')).not.toHaveClass('zoomed');
   });
+});
+
+test('slideCrop moves the crop against the drag and keeps it in frame', () => {
+  const crop = { x: 0.2, y: 0.3, w: 0.4, h: 0.5 };
+  expect(slideCrop(crop, { x: 0.5, y: 0 })).toEqual({ x: 0, y: 0.3, w: 0.4, h: 0.5 });
+  const right = slideCrop(crop, { x: -0.25, y: 0.2 });
+  expect(right.x).toBeCloseTo(0.3, 10);
+  expect(right.y).toBeCloseTo(0.2, 10);
+  expect(slideCrop(crop, { x: -10, y: -10 })).toEqual({ x: 0.6, y: 0.5, w: 0.4, h: 0.5 });
 });

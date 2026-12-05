@@ -39,6 +39,16 @@ export const CROP_VIEW_DELAY_MS = 250;
 // pinch) zooms about the pointer, from the fitted size up to MAX_EDIT_ZOOM.
 export const MAX_EDIT_ZOOM = 8;
 
+// slideCrop moves a crop the opposite way to a drag of `delta`, given as a
+// fraction of the crop's own on-screen size: in the cropped view the photo is
+// what follows the pointer, and the crop keeps its size and stays in frame.
+export const slideCrop = (crop, delta) => ({
+    x: clamp(crop.x - delta.x * crop.w, 0, 1 - crop.w),
+    y: clamp(crop.y - delta.y * crop.h, 0, 1 - crop.h),
+    w: crop.w,
+    h: crop.h,
+});
+
 // zoomAbout returns the pan that keeps the point under the pointer still as
 // the zoom goes from `from` to `to`. Points are measured from the preview's
 // centre, which is where the unzoomed photo is centred: a screen point m shows
@@ -528,12 +538,13 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
     const viewRef = useRef(null);
     viewRef.current = { zoom, pan, display: sizes.display, area };
 
-    // A different photo, or a switch between the full and cropped views, starts
-    // again from the fitted view.
+    // A different photo, a switch between the full and cropped views, or a
+    // crop of another size starts again from the fitted view. Sliding the crop
+    // about in the cropped view keeps the zoom, so a detail can be framed.
     useEffect(() => {
         setZoom(1);
         setPan({ x: 0, y: 0 });
-    }, [photoName, regionX, regionY, regionW, regionH]);
+    }, [photoName, viewCropped, regionW, regionH]);
 
     // A resize can leave the photo pushed past the preview's edge.
     const displayWidth = sizes.display?.width;
@@ -759,6 +770,16 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
                 }, view.zoom, view.display, view.area));
                 return;
             }
+            if (drag.mode === 'slide') {
+                // The photo follows the pointer under the crop, so the crop
+                // itself goes the other way: drag the bird left to put more
+                // sky on its right.
+                setCrop(slideCrop(drag.origin, {
+                    x: (event.clientX - drag.start.x) / drag.frame.width,
+                    y: (event.clientY - drag.start.y) / drag.frame.height,
+                }));
+                return;
+            }
             const point = pointAt(event);
             if (drag.mode === 'move') {
                 setCrop({
@@ -772,15 +793,18 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
             }
         };
         const handleUp = () => {
-            if (!dragRef.current) return;
-            const wasPan = dragRef.current.mode === 'pan';
+            const drag = dragRef.current;
+            if (!drag) return;
             dragRef.current = null;
-            if (wasPan) return;
+            if (drag.mode === 'pan' || drag.mode === 'slide') return;
             // A click rather than a drag means "no crop" — back to the full frame.
             setCrop(current => (current && (current.w < MIN_CROP || current.h < MIN_CROP) ? clearedCrop() : current));
-            // Once there is a crop it fills the workspace, so what is judged
-            // from here on is the photo as it will be saved — but only after
-            // a short pause, never while the box is still being dragged.
+            // Tweaking a crop that was already there keeps the full view, so
+            // the next tweak can follow; only the Cropped button leaves it.
+            if (drag.hadCrop) return;
+            // A brand-new crop fills the workspace, so what is judged from
+            // here on is the photo as it will be saved — but only after a
+            // short pause, never while the box is still being dragged.
             cancelCropViewTimer();
             cropViewTimerRef.current = setTimeout(() => {
                 cropViewTimerRef.current = null;
@@ -822,14 +846,28 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
             setPicking(false);
             return;
         }
-        // Zoomed in, a drag pans: always in the cropped view, which is for
-        // looking, and in the full view with the middle button or Space held,
-        // since a plain drag there draws the crop.
-        const wantsPan = viewCropped || event.button === 1 || spaceHeldRef.current;
-        if (wantsPan) {
+        // Zoomed in, the middle button or Space held pans in either view,
+        // since a plain drag is busy with the crop in both.
+        if (event.button === 1 || spaceHeldRef.current) {
             if (zoom > 1) {
                 dragRef.current = { mode: 'pan', start: { x: event.clientX, y: event.clientY }, origin: pan };
             }
+            return;
+        }
+
+        // In the cropped view a drag slides the photo about under the crop,
+        // so it can be reframed without going back to the full view. The
+        // frame's on-screen size (zoom included) turns pixels into fractions
+        // of the crop, and it holds still for the length of the drag.
+        if (viewCropped) {
+            const rect = frameRef.current ? frameRef.current.getBoundingClientRect() : null;
+            if (!rect || !rect.width || !rect.height) return;
+            dragRef.current = {
+                mode: 'slide',
+                start: { x: event.clientX, y: event.clientY },
+                origin: crop,
+                frame: { width: rect.width, height: rect.height },
+            };
             return;
         }
 
@@ -840,10 +878,12 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
 
         const handle = event.target.dataset && event.target.dataset.handle;
         const current = crop || FULL_CROP;
+        const hadCrop = !isFullCrop(crop);
 
         if (handle) {
             // Resizing pivots on the corner opposite the one being dragged.
             dragRef.current = {
+                hadCrop,
                 mode: 'resize',
                 anchor: {
                     x: handle.includes('w') ? current.x + current.w : current.x,
@@ -852,13 +892,14 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
             };
         } else if (event.target.dataset && event.target.dataset.cropBox && !isFullCrop(crop)) {
             dragRef.current = {
+                hadCrop,
                 mode: 'move',
                 start: point,
                 origin: { x: current.x, y: current.y },
                 size: { w: current.w, h: current.h },
             };
         } else {
-            dragRef.current = { mode: 'resize', anchor: point };
+            dragRef.current = { hadCrop, mode: 'resize', anchor: point };
             setCrop({ x: point.x, y: point.y, w: 0, h: 0 });
         }
     };
@@ -922,7 +963,8 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
                 </h2>
                 <span className="edit-workspace-hint">
                     Hover a <strong>?</strong> to learn what a control does. Drag on the full photo to
-                    crop; scroll to zoom, then drag (or hold Space in the full view) to pan.
+                    crop, or drag the cropped photo to reframe it; scroll to zoom, and middle-drag or
+                    hold Space to pan.
                 </span>
                 {zoom > 1 && (
                     <button
@@ -1071,10 +1113,11 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
                         </div>
                         <p className="modal-hint edit-hint">
                             Drag on the photo to draw a crop, drag inside it to move, or drag a corner
-                            to resize; click once outside the box to clear it. Once cropped the preview
-                            shows just the crop; switch to <strong>Full</strong> to change it. A locked
-                            ratio holds every drag at one shape, and presets follow the photo, so 3:2
-                            stays upright on a portrait shot.
+                            to resize; click once outside the box to clear it. A new crop then fills the
+                            preview, where dragging slides the photo about under it; <strong>Full</strong>
+                            goes back to the whole photo for tweaks, and stays there until you
+                            press <strong>Cropped</strong>. A locked ratio holds every drag at one shape,
+                            and presets follow the photo, so 3:2 stays upright on a portrait shot.
                         </p>
                     </section>
 
