@@ -86,6 +86,23 @@ Recovering a blown-out sky (typical: a bird exposed correctly against a bright s
    subject should not get much darker), look at the preview image, iterate.
 5. apply_edit with the settings you chose. The web UI picks it up on reload.
 
+Brightening the bird and not the background (or the reverse) is a mask:
+- masks is a list of local adjustments. Each has shapes (ellipse or rect boxes
+  in fractions 0-1 of the upright photo, x/y the top-left corner), a feather
+  (0-100, try 40-60) and its own temperature/tint/exposure/black/highlights/
+  shadows, which are ADDED to the whole-photo settings wherever the mask
+  covers. Outside the mask the photo renders exactly as the whole-photo
+  settings alone would.
+- A loose ellipse around the bird with exposure +0.3…+1 lifts the bird. Behind
+  a pale sky, add range {"min":0,"max":60} so the sky inside the ellipse drops
+  out and leaves no halo (range is the brightness as shot, 0-100).
+- "invert": true selects everything but the shapes: to keep the background as
+  it was while the whole photo is lifted for the bird, invert the bird's
+  ellipse and give it the opposite exposure. subtract: true cuts a shape out.
+- preview_edit reports each mask's coverage_pct with before/after stats over
+  the pixels it covers at least half, so you can check the bird moved and the
+  rest did not. Later masks blend over earlier ones where they overlap.
+
 Every setting is absolute (not relative to the current edit) and omitted ones
 default to 0, i.e. no change. preview_edit with include_image=false is cheap.`
 
@@ -343,6 +360,59 @@ func editSettingsSchema() map[string]interface{} {
 				"h": map[string]interface{}{"type": "number"},
 			},
 			"required": []string{"x", "y", "w", "h"},
+		},
+		"masks": masksSchema(),
+	}
+}
+
+// masksSchema describes the masks an edit can carry. Their adjustments are
+// offsets on the whole-photo settings, so they share its ranges, except that
+// the shadow lift can also be taken away.
+func masksSchema() map[string]interface{} {
+	num := func(min, max float64, desc string) map[string]interface{} {
+		return map[string]interface{}{"type": "number", "minimum": min, "maximum": max, "description": desc}
+	}
+	shape := map[string]interface{}{
+		"type": "object",
+		"properties": map[string]interface{}{
+			"kind":     map[string]interface{}{"type": "string", "enum": []string{maskShapeEllipse, maskShapeRect}},
+			"x":        num(-1, 2, "Left edge of the shape's box, as a fraction of the photo's width."),
+			"y":        num(-1, 2, "Top edge of the shape's box, as a fraction of the photo's height."),
+			"w":        num(minMaskShape, 3, "Width of the box, as a fraction of the photo's width."),
+			"h":        num(minMaskShape, 3, "Height of the box, as a fraction of the photo's height."),
+			"feather":  num(0, 100, "How far in from the edge the mask fades up to full strength, as a percent of the shape's size. 0 is a hard edge; 50 is a good start."),
+			"subtract": map[string]interface{}{"type": "boolean", "description": "Cut this shape out of the ones before it."},
+		},
+		"required": []string{"kind", "x", "y", "w", "h"},
+	}
+	return map[string]interface{}{
+		"type":        "array",
+		"maxItems":    maxMasks,
+		"description": "Local adjustments, stacked in order. Each mask's sliders are added to the whole-photo settings wherever its shapes cover.",
+		"items": map[string]interface{}{
+			"type": "object",
+			"properties": map[string]interface{}{
+				"name":   map[string]interface{}{"type": "string", "maxLength": maxMaskNameLength},
+				"shapes": map[string]interface{}{"type": "array", "maxItems": maxMaskShapes, "items": shape},
+				"invert": map[string]interface{}{"type": "boolean", "description": "Select everything except the shapes."},
+				"hidden": map[string]interface{}{"type": "boolean", "description": "Keep the mask but leave it out of the render."},
+				"range": map[string]interface{}{
+					"type":        "object",
+					"description": "Only pixels whose brightness as shot is between min and max (0-100) — e.g. max 60 keeps a pale sky out of a mask on a dark bird.",
+					"properties": map[string]interface{}{
+						"min": num(0, 100, "Darkest brightness included."),
+						"max": num(0, 100, "Brightest brightness included."),
+					},
+					"required": []string{"min", "max"},
+				},
+				"exposure":    num(-5, 5, "Stops added to the whole-photo exposure inside the mask."),
+				"highlights":  num(-100, 100, "Added to the whole-photo highlights inside the mask."),
+				"shadows":     num(-100, 100, "Added to the whole-photo shadow lift inside the mask (the sum stays within 0-100)."),
+				"black":       num(-100, 100, "Added to the whole-photo black point inside the mask."),
+				"temperature": num(-100, 100, "Added to the whole-photo temperature inside the mask."),
+				"tint":        num(-100, 100, "Added to the whole-photo tint inside the mask."),
+			},
+			"required": []string{"shapes"},
 		},
 	}
 }
@@ -728,6 +798,56 @@ func measureTones(img image.Image) frameStats {
 	return frameStats{Width: b.Dx(), Height: b.Dy(), Whole: whole.stats(true), Regions: regions}
 }
 
+// maskReport is how one mask landed: how much of the frame it covers, and the
+// tones of the pixels it covers at least half before and after the edit.
+type maskReport struct {
+	Index       int       `json:"index"`
+	Name        string    `json:"name,omitempty"`
+	Active      bool      `json:"active"`
+	CoveragePct float64   `json:"coverage_pct"`
+	Before      toneStats `json:"before"`
+	After       toneStats `json:"after"`
+}
+
+// measureMasks reports every mask over a before/after pair of stats frames,
+// both pictures of `region` of the upright photo. Each mask's pixels are picked
+// on the before frame, as the render picks them on the photo as shot.
+func measureMasks(before, after image.Image, region cropRect, masks []editMask) []maskReport {
+	src, out := toRGBA(before), toRGBA(after)
+	reports := []maskReport{}
+	for i, m := range masks {
+		b, ob := src.Bounds(), out.Bounds()
+		if b.Size() != ob.Size() {
+			break // both are the same crop of the same frame; never expected
+		}
+		weights := maskWeights(src, region, m)
+		var in, res statsAccumulator
+		var total float64
+		w := b.Dx()
+		for y := 0; y < b.Dy(); y++ {
+			for x := 0; x < w; x++ {
+				wt := weights[y*w+x]
+				total += float64(wt) / 255
+				if wt < 128 {
+					continue
+				}
+				si, oi := src.PixOffset(b.Min.X+x, b.Min.Y+y), out.PixOffset(ob.Min.X+x, ob.Min.Y+y)
+				in.add(src.Pix[si], src.Pix[si+1], src.Pix[si+2])
+				res.add(out.Pix[oi], out.Pix[oi+1], out.Pix[oi+2])
+			}
+		}
+		pct := 0.0
+		if n := len(weights); n > 0 {
+			pct = round2(100 * total / float64(n))
+		}
+		reports = append(reports, maskReport{
+			Index: i, Name: m.Name, Active: m.active(), CoveragePct: pct,
+			Before: in.stats(false), After: res.stats(false),
+		})
+	}
+	return reports
+}
+
 type photoArgs struct {
 	Session      string `json:"session"`
 	Photo        string `json:"photo"`
@@ -825,15 +945,16 @@ func mcpAnalyzePhoto(args json.RawMessage) (mcpToolResult, error) {
 
 type editArgs struct {
 	photoArgs
-	Crop        *cropRect `json:"crop"`
-	Temperature float64   `json:"temperature"`
-	Tint        float64   `json:"tint"`
-	Exposure    float64   `json:"exposure"`
-	Black       float64   `json:"black"`
-	Highlights  float64   `json:"highlights"`
-	Shadows     float64   `json:"shadows"`
-	Sky         float64   `json:"sky"`
-	Horizon     float64   `json:"horizon"`
+	Crop        *cropRect  `json:"crop"`
+	Temperature float64    `json:"temperature"`
+	Tint        float64    `json:"tint"`
+	Exposure    float64    `json:"exposure"`
+	Black       float64    `json:"black"`
+	Highlights  float64    `json:"highlights"`
+	Shadows     float64    `json:"shadows"`
+	Sky         float64    `json:"sky"`
+	Horizon     float64    `json:"horizon"`
+	Masks       []editMask `json:"masks"`
 }
 
 func (a editArgs) edit() photoEdit {
@@ -847,6 +968,7 @@ func (a editArgs) edit() photoEdit {
 		Shadows:     a.Shadows,
 		Sky:         a.Sky,
 		Horizon:     a.Horizon,
+		Masks:       a.Masks,
 	}
 }
 
@@ -880,18 +1002,25 @@ func mcpPreviewEdit(args json.RawMessage) (mcpToolResult, error) {
 	// "before" is the original with only the crop applied, so both sets of
 	// numbers describe the same pixels.
 	before := upright
+	region := cropRect{W: 1, H: 1}
 	if edit.Crop != nil && !edit.Crop.isFull() {
 		before = cropImage(upright, *edit.Crop)
+		region = *edit.Crop
 	}
+	beforeStats, afterStats := statsFrame(before), statsFrame(rendered)
 
-	result, err := textResult(map[string]interface{}{
+	report := map[string]interface{}{
 		"session":  req.Session,
 		"photo":    req.Photo,
 		"settings": edit,
 		"saved":    false,
-		"before":   measureTones(statsFrame(before)),
-		"after":    measureTones(statsFrame(rendered)),
-	})
+		"before":   measureTones(beforeStats),
+		"after":    measureTones(afterStats),
+	}
+	if len(edit.Masks) > 0 {
+		report["masks"] = measureMasks(beforeStats, afterStats, region, edit.Masks)
+	}
+	result, err := textResult(report)
 	if err != nil || !req.wantImage() {
 		return result, err
 	}

@@ -248,3 +248,45 @@ func TestMCPStdio(t *testing.T) {
 		t.Fatalf("stdio replies = %q", lines)
 	}
 }
+
+// TestMCPPreviewReportsMasks checks an agent can lift the bird with a mask and
+// read back that the bird moved and the rest of the frame did not.
+func TestMCPPreviewReportsMasks(t *testing.T) {
+	session := withTestSession(t, "bird.png", greyFrame(t, 40, 40, 220, 60, 16, 16, 24, 24))
+
+	var preview struct {
+		Masks []maskReport `json:"masks"`
+		After frameStats   `json:"after"`
+	}
+	callTool(t, "preview_edit", map[string]interface{}{
+		"session": session, "photo": "bird.png", "include_image": false,
+		"masks": []map[string]interface{}{{
+			"name":     "Bird",
+			"shapes":   []map[string]interface{}{{"kind": "ellipse", "x": 0.25, "y": 0.25, "w": 0.5, "h": 0.5, "feather": 40}},
+			"range":    map[string]interface{}{"min": 0, "max": 50},
+			"exposure": 1,
+		}},
+	}, &preview)
+	if len(preview.Masks) != 1 {
+		t.Fatalf("masks = %+v", preview.Masks)
+	}
+	m := preview.Masks[0]
+	if !m.Active || m.Name != "Bird" || m.CoveragePct <= 0 || m.CoveragePct > 10 {
+		t.Errorf("mask report = %+v, want an active mask covering about the bird's 4%%", m)
+	}
+	if m.Before.P50 != 60 || m.After.P50 <= 60 {
+		t.Errorf("mask before p50 %d, after %d: want the bird's 60 lifted", m.Before.P50, m.After.P50)
+	}
+	if preview.After.Regions["top"].P50 != 220 {
+		t.Errorf("the sky moved: top p50 = %d", preview.After.Regions["top"].P50)
+	}
+
+	// A misspelt mask setting is an error, not a silently ignored field.
+	res := callTool(t, "preview_edit", map[string]interface{}{
+		"session": session, "photo": "bird.png", "include_image": false,
+		"masks": []map[string]interface{}{{"shapes": []interface{}{}, "exposur": 1}},
+	}, nil)
+	if !res.IsError {
+		t.Error("an unknown mask field should be refused")
+	}
+}

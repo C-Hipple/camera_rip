@@ -801,6 +801,7 @@ test('the editor posts the slider values and flags the photo as edited', async (
     shadows: 45,
     sky: 70,
     horizon: 40,
+    masks: [],
   }));
 
   // A successful edit closes the modal and marks the photo everywhere it appears
