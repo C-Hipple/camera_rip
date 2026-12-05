@@ -274,6 +274,41 @@
     cursor: crosshair;
 }
 
+/* Zoomed, the frame is scaled about its centre and panned; the preview clips
+   it. The handles and the horizon label are scaled back down so they stay
+   the size they were rather than growing with the photo. */
+.edit-canvas-frame {
+    transform-origin: center center;
+}
+
+.edit-canvas-frame .edit-crop-handle {
+    transform: scale(calc(1 / var(--edit-zoom, 1)));
+}
+
+.edit-canvas-frame .edit-horizon-label {
+    transform: scale(calc(1 / var(--edit-zoom, 1)));
+    transform-origin: top right;
+}
+
+.edit-canvas-frame.cropped-view.zoomed:not(.picking) {
+    cursor: grab;
+}
+
+.edit-zoom-reset {
+    padding: 3px 10px;
+    font-size: 0.8rem;
+    font-family: monospace;
+    color: #ebdbb2;
+    background-color: #3c3836;
+    border: 1px solid #665c54;
+    border-radius: 4px;
+    cursor: pointer;
+}
+
+.edit-zoom-reset:hover {
+    background-color: #504945;
+}
+
 /* The cropped view is for looking, not cropping, so it drops the crosshair
    unless the grey picker is armed. */
 .edit-canvas-frame.cropped-view:not(.picking) {
