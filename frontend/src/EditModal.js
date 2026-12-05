@@ -5,10 +5,15 @@ import './EditModal.css';
 
 const API_URL = process.env.REACT_APP_API_URL || 'http://localhost:5001';
 
-// The preview canvas is backed at this size and scaled down by CSS on narrow
-// windows; the crop overlay measures the rendered rect, so it follows along.
-const PREVIEW_MAX_WIDTH = 640;
-const PREVIEW_MAX_HEIGHT = 460;
+// The editor takes over the photo area, so the preview is drawn as large as
+// that area allows and backed at the screen's own resolution, capped at this
+// many pixels along its longer side: the tone pass runs over every backing
+// pixel on each slider move, so the cap is what keeps a drag smooth.
+const PREVIEW_MAX_SIDE = 2048;
+// Until the workspace has been measured (and in tests, where nothing has a
+// size) the preview is backed at this size and scaled down by CSS. The crop
+// overlay measures the rendered rect either way, so it follows along.
+const FALLBACK_PREVIEW = { width: 640, height: 460 };
 
 // These mirror backend-go/edit.go so the preview shows what gets saved.
 const DISPLAY_GAMMA = 2.2;
@@ -122,8 +127,15 @@ export const greyPointWhiteBalance = (r, g, b) => {
 // both places.
 export const skyGradient = (y, height, horizon) => {
     if (height <= 0) return 0;
+    return skyGradientAt((y + 0.5) / height, horizon);
+};
+
+// skyGradientAt is skyGradient for a point given as a fraction of the full
+// photo's height, which is what the cropped preview has to ask for: its rows
+// are a slice of the photo, and the gradient belongs to the whole of it.
+export const skyGradientAt = (fraction, horizon) => {
     const edge = clamp01(horizon / 100);
-    return 1 - smoothstep(edge, edge + SKY_FEATHER, (y + 0.5) / height);
+    return 1 - smoothstep(edge, edge + SKY_FEATHER, fraction);
 };
 
 // skyPullStops turns the slider into stops of exposure taken off the sky. It
@@ -246,10 +258,27 @@ export const rectFromAnchor = (anchor, point, aspect) => {
     };
 };
 
-// fitInside scales width x height down to fit the preview box, never up.
-const fitInside = (width, height) => {
-    const scale = Math.min(1, PREVIEW_MAX_WIDTH / width, PREVIEW_MAX_HEIGHT / height);
+// fitInside scales width x height to fit inside box, keeping its shape. It
+// only ever shrinks unless `grow` is set, which the on-screen size wants so a
+// small photo still fills the workspace.
+export const fitInside = (width, height, box, grow = false) => {
+    const scale = Math.min(grow ? Infinity : 1, box.width / width, box.height / height);
     return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) };
+};
+
+// previewSizes works out how big the preview is drawn on screen (`display`,
+// null until the workspace has been measured) and how many pixels back it
+// (`backing`): the display size at the screen's pixel density, never more than
+// the photo has, and never past PREVIEW_MAX_SIDE.
+export const previewSizes = (imageWidth, imageHeight, area, pixelRatio = 1) => {
+    const iw = imageWidth || 1;
+    const ih = imageHeight || 1;
+    if (!area || area.width <= 0 || area.height <= 0) {
+        return { display: null, backing: fitInside(iw, ih, FALLBACK_PREVIEW) };
+    }
+    const display = fitInside(iw, ih, area, true);
+    const dense = fitInside(iw, ih, { width: display.width * pixelRatio, height: display.height * pixelRatio });
+    return { display, backing: fitInside(dense.width, dense.height, { width: PREVIEW_MAX_SIDE, height: PREVIEW_MAX_SIDE }) };
 };
 
 // What each control is for, shown by the "?" beside it. Written for someone who
@@ -364,16 +393,26 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
     // shape only needs checking once, the way the gallery album stays picked.
     const [aspectLock, setAspectLock] = useState(false);
     const [aspectPreset, setAspectPreset] = useState('original');
+    // Whether a crop is previewed on its own, filling the workspace, or as a
+    // box over the whole photo. Only the full view can draw or move a crop.
+    const [showCropped, setShowCropped] = useState(true);
 
     // Armed by the grey-point button; the next click on the photo samples
     // instead of starting a crop.
     const [picking, setPicking] = useState(false);
 
+    // The room the preview has to fill, measured off the workspace. The node
+    // is held in state (a callback ref) so the observer starts once it exists.
+    const [area, setArea] = useState(null);
+    const [previewNode, setPreviewNode] = useState(null);
+
     const canvasRef = useRef(null);
     const frameRef = useRef(null);
     const dragRef = useRef(null);
-    // The photo as drawn, before any of the sliders touched it. The picker has
-    // to solve against the original colours, not the ones it is looking at.
+    // The photo as drawn, before any of the sliders touched it, with the image
+    // and size it was drawn at. The picker has to solve against the original
+    // colours, not the ones it is looking at, and keeping it means a slider
+    // move only reruns the tone pass rather than redrawing the photo first.
     const sourceFrameRef = useRef(null);
 
     // Edits always render from the pristine original, so the editor previews
@@ -394,6 +433,7 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
         setSky(initialEdit?.sky || 0);
         setHorizon(initialEdit?.horizon || DEFAULT_HORIZON_PERCENT);
         setCrop(initialEdit?.crop || null);
+        setShowCropped(true);
         setImage(null);
         setLoadFailed(false);
     }, [isOpen, photoName, initialEdit]);
@@ -411,13 +451,43 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
         return () => { cancelled = true; };
     }, [isOpen, sourceUrl]);
 
-    // Redraw whenever the image or any of the controls change.
+    // Follow the workspace's size, so the preview grows and shrinks with the
+    // window. Browsers without ResizeObserver (and jsdom) keep the fallback.
+    useEffect(() => {
+        if (!isOpen || !previewNode || typeof ResizeObserver === 'undefined') return undefined;
+        const measure = () => {
+            const style = window.getComputedStyle(previewNode);
+            const padX = parseFloat(style.paddingLeft || 0) + parseFloat(style.paddingRight || 0);
+            const padY = parseFloat(style.paddingTop || 0) + parseFloat(style.paddingBottom || 0);
+            const width = Math.floor(previewNode.clientWidth - padX);
+            const height = Math.floor(previewNode.clientHeight - padY);
+            setArea(prev => (prev && prev.width === width && prev.height === height ? prev : { width, height }));
+        };
+        measure();
+        const observer = new ResizeObserver(measure);
+        observer.observe(previewNode);
+        return () => observer.disconnect();
+    }, [isOpen, previewNode]);
+
+    // What the preview shows: the crop on its own once there is one (unless the
+    // full view was asked for), else the whole photo.
+    const viewCropped = Boolean(image) && showCropped && !isFullCrop(crop);
+    const region = viewCropped ? crop : FULL_CROP;
+    const { x: regionX, y: regionY, w: regionW, h: regionH } = region;
+
+    const sizes = previewSizes((image?.naturalWidth || 1) * regionW, (image?.naturalHeight || 1) * regionH, area,
+        typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
+    const backingWidth = sizes.backing.width;
+    const backingHeight = sizes.backing.height;
+
+    // Redraw whenever the image, its size or any of the controls change.
     useEffect(() => {
         const canvas = canvasRef.current;
         if (!canvas || !image) return;
-        const { width, height } = fitInside(image.naturalWidth || 1, image.naturalHeight || 1);
-        canvas.width = width;
-        canvas.height = height;
+        const width = backingWidth;
+        const height = backingHeight;
+        if (canvas.width !== width) canvas.width = width;
+        if (canvas.height !== height) canvas.height = height;
 
         let ctx = null;
         try {
@@ -427,14 +497,28 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
         }
         if (!ctx) return;
 
-        ctx.drawImage(image, 0, 0, width, height);
+        // Only the part of the photo on show is drawn, at the backing size, so
+        // a small crop is previewed as sharply as the whole frame is.
+        const nw = image.naturalWidth || 1;
+        const nh = image.naturalHeight || 1;
+        const drawRegion = (target) => target.drawImage(
+            image, regionX * nw, regionY * nh, regionW * nw, regionH * nh, 0, 0, width, height);
+
         try {
-            const frame = ctx.getImageData(0, 0, width, height);
-            // Keep the untouched pixels for the grey-point picker, which has to
-            // solve against the photo's own colours rather than the preview's.
-            sourceFrameRef.current = frame;
+            const cached = sourceFrameRef.current;
+            let frame;
+            const regionKey = `${regionX},${regionY},${regionW},${regionH}`;
+            if (cached && cached.image === image && cached.regionKey === regionKey &&
+                cached.frame.width === width && cached.frame.height === height) {
+                frame = cached.frame;
+            } else {
+                drawRegion(ctx);
+                frame = ctx.getImageData(0, 0, width, height);
+                sourceFrameRef.current = { image, regionKey, frame };
+            }
             if (exposure === 0 && black === 0 && highlights === 0 &&
                 shadows === 0 && sky === 0 && temperature === 0 && tint === 0) {
+                ctx.putImageData(frame, 0, 0);
                 return;
             }
 
@@ -454,7 +538,9 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
             for (let y = 0; y < height; y++) {
                 let luts = base;
                 if (pull) {
-                    const weight = skyGradient(y, height, horizon);
+                    // Rows are measured against the whole photo, as the
+                    // backend grades it before cropping.
+                    const weight = skyGradientAt(regionY + ((y + 0.5) / height) * regionH, horizon);
                     if (weight > 0) {
                         if (weight !== gradedFor) {
                             graded = buildRowLUTs(settings, pull * weight);
@@ -476,14 +562,16 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
             // A tainted canvas can't be read back; the preview then shows the
             // photo unadjusted rather than nothing at all.
             sourceFrameRef.current = null;
+            drawRegion(ctx);
         }
-    }, [image, temperature, tint, exposure, black, highlights, shadows, sky, horizon]);
+    }, [image, backingWidth, backingHeight, regionX, regionY, regionW, regionH,
+        temperature, tint, exposure, black, highlights, shadows, sky, horizon]);
 
     // sampleGrey reads a small patch of the untouched photo around a point and
     // sets the white balance that turns it neutral. A patch rather than a single
     // pixel so sensor noise in a smooth sky cannot swing the answer.
     const sampleGrey = useCallback((point) => {
-        const frame = sourceFrameRef.current;
+        const frame = sourceFrameRef.current?.frame;
         const canvas = canvasRef.current;
         if (!frame || !canvas) return false;
         const { width, height } = frame;
@@ -553,6 +641,9 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
             dragRef.current = null;
             // A click rather than a drag means "no crop" — back to the full frame.
             setCrop(current => (current && (current.w < MIN_CROP || current.h < MIN_CROP) ? clearedCrop() : current));
+            // Once there is a crop it fills the workspace, so what is judged
+            // from here on is the photo as it will be saved.
+            setShowCropped(true);
         };
         window.addEventListener('pointermove', handleMove);
         window.addEventListener('pointerup', handleUp);
@@ -589,6 +680,9 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
             setPicking(false);
             return;
         }
+        // The cropped view is for judging the result; cropping happens in
+        // the full view, where the rest of the photo is there to crop into.
+        if (viewCropped) return;
 
         const handle = event.target.dataset && event.target.dataset.handle;
         const current = crop || FULL_CROP;
@@ -629,6 +723,10 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
 
     const box = crop || FULL_CROP;
     const cropped = !isFullCrop(crop);
+    // The horizon is placed on the whole photo; in the cropped view it is
+    // shown where it falls within the crop, if it falls within it at all.
+    const horizonTop = (horizon / 100 - region.y) / region.h;
+    const horizonInView = horizon < 100 && horizonTop > 0 && horizonTop < 1;
     const cropLabel = image
         ? `${Math.max(1, Math.round(box.w * image.naturalWidth))} × ${Math.max(1, Math.round(box.h * image.naturalHeight))} px`
         : '—';
@@ -638,30 +736,62 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
         onApply({ crop: cropped ? box : null, temperature, tint, exposure, black, highlights, shadows, sky, horizon });
     };
 
-    return (
-        <div className="modal-overlay" onClick={() => { if (!isBusy) onClose(); }}>
-            <div className="modal-content edit-modal" onClick={(e) => e.stopPropagation()}>
-                <h2 className="modal-title edit-modal-title">Edit {photoName}</h2>
+    const slider = ({ id, label, help, min, max, step, value, set, parse = (v) => parseInt(v, 10), readout, disabled = false }) => (
+        <div className="edit-slider-row">
+            <span className="edit-slider-label">
+                <label htmlFor={id}>{label}</label>
+                <HelpTip label={label}>{help}</HelpTip>
+            </span>
+            <input
+                id={id}
+                type="range"
+                min={min}
+                max={max}
+                step={step}
+                value={value}
+                disabled={isBusy || disabled}
+                onChange={(e) => set(parse(e.target.value))}
+            />
+            <span className="edit-slider-value">{readout}</span>
+        </div>
+    );
+    const signed = (v) => `${v > 0 ? '+' : ''}${v}`;
 
-                <div className="edit-preview">
-                    {loadFailed ? (
-                        <p className="edit-preview-message">Could not load this photo for editing.</p>
-                    ) : (
-                        <div
-                            className={`edit-canvas-frame ${picking ? 'picking' : ''}`}
-                            ref={frameRef}
-                            onPointerDown={handlePointerDown}
-                        >
-                            <canvas ref={canvasRef} className="edit-canvas" />
-                            {sky > 0 && horizon < 100 && (
-                                <div
-                                    className="edit-horizon-guide"
-                                    style={{ top: `${horizon}%` }}
-                                    aria-hidden="true"
-                                >
-                                    <span className="edit-horizon-label">horizon</span>
-                                </div>
-                            )}
+    // The editor takes the place of the photo and its controls rather than
+    // floating over them, so the preview is as large as the photo was and the
+    // effect of every slider can be judged at a useful size.
+    return (
+        <div className="edit-workspace">
+            <div className="edit-workspace-header">
+                <h2 className="edit-workspace-title">
+                    Editing <span className="edit-workspace-name">{photoName}</span>
+                </h2>
+                <span className="edit-workspace-hint">
+                    Hover a <strong>?</strong> to learn what a control does. Drag on the full photo to crop.
+                </span>
+            </div>
+
+            <div className="edit-preview" ref={setPreviewNode}>
+                {loadFailed ? (
+                    <p className="edit-preview-message">Could not load this photo for editing.</p>
+                ) : (
+                    <div
+                        className={`edit-canvas-frame ${picking ? 'picking' : ''} ${sizes.display ? 'sized' : ''} ${viewCropped ? 'cropped-view' : ''}`}
+                        ref={frameRef}
+                        onPointerDown={handlePointerDown}
+                        style={sizes.display && image ? { width: sizes.display.width, height: sizes.display.height } : undefined}
+                    >
+                        <canvas ref={canvasRef} className="edit-canvas" />
+                        {sky > 0 && horizonInView && (
+                            <div
+                                className="edit-horizon-guide"
+                                style={{ top: `${horizonTop * 100}%` }}
+                                aria-hidden="true"
+                            >
+                                <span className="edit-horizon-label">horizon</span>
+                            </div>
+                        )}
+                        {image && !viewCropped && (
                             <div
                                 className={`edit-crop-box ${cropped ? '' : 'full-frame'}`}
                                 data-crop-box="true"
@@ -677,232 +807,147 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
                                 <span className="edit-crop-handle sw" data-handle="sw" />
                                 <span className="edit-crop-handle se" data-handle="se" />
                             </div>
-                            {!image && !loadFailed && <p className="edit-preview-message">Loading preview…</p>}
-                        </div>
-                    )}
-                </div>
+                        )}
+                        {!image && <p className="edit-preview-message">Loading preview…</p>}
+                    </div>
+                )}
+            </div>
 
+            <div className="edit-panel">
                 <div className="edit-controls">
-                    <div className="edit-group-row">
-                        <div className="edit-group-heading">
-                            <h3 className="edit-group-title">Colour</h3>
-                            <HelpTip label="white balance">{EDIT_HELP.colour}</HelpTip>
-                        </div>
-                        <div className="edit-group-heading">
-                            <button
-                                type="button"
-                                className={`modal-button modal-button-cancel edit-picker-button ${picking ? 'armed' : ''}`}
-                                onClick={() => setPicking(p => !p)}
-                                disabled={isBusy || !image}
-                                aria-pressed={picking}
-                            >
-                                {picking ? 'Click a grey…' : 'Pick grey'}
-                            </button>
-                            <HelpTip label="the grey point picker" align="right">{EDIT_HELP.pickGrey}</HelpTip>
-                        </div>
-                    </div>
-                    <div className="edit-slider-row">
-                        <span className="edit-slider-label">
-                            <label htmlFor="edit-temperature">Temperature</label>
-                            <HelpTip label="Temperature">{EDIT_HELP.temperature}</HelpTip>
-                        </span>
-                        <input
-                            id="edit-temperature"
-                            type="range"
-                            min="-100"
-                            max="100"
-                            step="1"
-                            value={temperature}
-                            disabled={isBusy}
-                            onChange={(e) => setTemperature(parseInt(e.target.value, 10))}
-                        />
-                        <span className="edit-slider-value">{temperature > 0 ? '+' : ''}{temperature}</span>
-                    </div>
-                    <div className="edit-slider-row">
-                        <span className="edit-slider-label">
-                            <label htmlFor="edit-tint">Tint</label>
-                            <HelpTip label="Tint">{EDIT_HELP.tint}</HelpTip>
-                        </span>
-                        <input
-                            id="edit-tint"
-                            type="range"
-                            min="-100"
-                            max="100"
-                            step="1"
-                            value={tint}
-                            disabled={isBusy}
-                            onChange={(e) => setTint(parseInt(e.target.value, 10))}
-                        />
-                        <span className="edit-slider-value">{tint > 0 ? '+' : ''}{tint}</span>
-                    </div>
-
-                    <div className="edit-group-row">
-                        <div className="edit-group-heading">
-                            <h3 className="edit-group-title">Tone</h3>
-                            <HelpTip label="the tone controls">{EDIT_HELP.tone}</HelpTip>
-                        </div>
-                    </div>
-                    <div className="edit-slider-row">
-                        <span className="edit-slider-label">
-                            <label htmlFor="edit-exposure">Exposure</label>
-                            <HelpTip label="Exposure">{EDIT_HELP.exposure}</HelpTip>
-                        </span>
-                        <input
-                            id="edit-exposure"
-                            type="range"
-                            min={-EXPOSURE_RANGE}
-                            max={EXPOSURE_RANGE}
-                            step="0.05"
-                            value={exposure}
-                            disabled={isBusy}
-                            onChange={(e) => setExposure(parseFloat(e.target.value))}
-                        />
-                        <span className="edit-slider-value">{exposure > 0 ? '+' : ''}{exposure.toFixed(2)} EV</span>
-                    </div>
-                    <div className="edit-slider-row">
-                        <span className="edit-slider-label">
-                            <label htmlFor="edit-black">Black level</label>
-                            <HelpTip label="Black level">{EDIT_HELP.black}</HelpTip>
-                        </span>
-                        <input
-                            id="edit-black"
-                            type="range"
-                            min="-100"
-                            max="100"
-                            step="1"
-                            value={black}
-                            disabled={isBusy}
-                            onChange={(e) => setBlack(parseInt(e.target.value, 10))}
-                        />
-                        <span className="edit-slider-value">{black > 0 ? '+' : ''}{black}</span>
-                    </div>
-                    <div className="edit-slider-row">
-                        <span className="edit-slider-label">
-                            <label htmlFor="edit-highlights">Highlights</label>
-                            <HelpTip label="Highlights">{EDIT_HELP.highlights}</HelpTip>
-                        </span>
-                        <input
-                            id="edit-highlights"
-                            type="range"
-                            min="-100"
-                            max="100"
-                            step="1"
-                            value={highlights}
-                            disabled={isBusy}
-                            onChange={(e) => setHighlights(parseInt(e.target.value, 10))}
-                        />
-                        <span className="edit-slider-value">{highlights > 0 ? '+' : ''}{highlights}</span>
-                    </div>
-                    <div className="edit-slider-row">
-                        <span className="edit-slider-label">
-                            <label htmlFor="edit-shadows">Shadows</label>
-                            <HelpTip label="Shadows">{EDIT_HELP.shadows}</HelpTip>
-                        </span>
-                        <input
-                            id="edit-shadows"
-                            type="range"
-                            min="0"
-                            max="100"
-                            step="1"
-                            value={shadows}
-                            disabled={isBusy}
-                            onChange={(e) => setShadows(parseInt(e.target.value, 10))}
-                        />
-                        <span className="edit-slider-value">{shadows === 0 ? 'off' : `+${shadows}`}</span>
-                    </div>
-                    <div className="edit-slider-row">
-                        <span className="edit-slider-label">
-                            <label htmlFor="edit-sky">Sky</label>
-                            <HelpTip label="Sky">{EDIT_HELP.sky}</HelpTip>
-                        </span>
-                        <input
-                            id="edit-sky"
-                            type="range"
-                            min="0"
-                            max="100"
-                            step="1"
-                            value={sky}
-                            disabled={isBusy}
-                            onChange={(e) => setSky(parseInt(e.target.value, 10))}
-                        />
-                        <span className="edit-slider-value">{sky === 0 ? 'off' : `-${skyPullStops(sky).toFixed(2)} EV`}</span>
-                    </div>
-                    <div className="edit-slider-row">
-                        <span className="edit-slider-label">
-                            <label htmlFor="edit-horizon">Horizon</label>
-                            <HelpTip label="Horizon">{EDIT_HELP.horizon}</HelpTip>
-                        </span>
-                        <input
-                            id="edit-horizon"
-                            type="range"
-                            min={HORIZON_MIN_PERCENT}
-                            max="100"
-                            step="1"
-                            value={horizon}
-                            disabled={isBusy || sky === 0}
-                            onChange={(e) => setHorizon(parseInt(e.target.value, 10))}
-                        />
-                        <span className="edit-slider-value">{horizon >= 100 ? 'whole frame' : `${horizon}%`}</span>
-                    </div>
-                    <div className="edit-crop-row">
-                        <span className="edit-crop-summary">
-                            Crop: {cropped ? cropLabel : 'full frame'}
-                        </span>
-                        <div className="edit-aspect-controls">
-                            <label className="edit-aspect-lock" htmlFor="edit-aspect-lock">
-                                <input
-                                    id="edit-aspect-lock"
-                                    type="checkbox"
-                                    checked={aspectLock}
+                    <section className="edit-column" aria-label="Colour and crop">
+                        <div className="edit-group-row">
+                            <div className="edit-group-heading">
+                                <h3 className="edit-group-title">Colour</h3>
+                                <HelpTip label="white balance">{EDIT_HELP.colour}</HelpTip>
+                            </div>
+                            <div className="edit-group-heading">
+                                <button
+                                    type="button"
+                                    className={`modal-button modal-button-cancel edit-picker-button ${picking ? 'armed' : ''}`}
+                                    onClick={() => setPicking(p => !p)}
                                     disabled={isBusy || !image}
-                                    onChange={(e) => applyAspect(e.target.checked, aspectPreset)}
-                                />
-                                Lock ratio
-                            </label>
-                            <select
-                                className="modal-input edit-aspect-select"
-                                aria-label="Crop aspect ratio"
-                                value={aspectPreset}
-                                disabled={isBusy || !image || !aspectLock}
-                                onChange={(e) => applyAspect(true, e.target.value)}
-                            >
-                                {ASPECT_PRESETS.map(preset => (
-                                    <option key={preset.value} value={preset.value}>{preset.label}</option>
-                                ))}
-                            </select>
+                                    aria-pressed={picking}
+                                >
+                                    {picking ? 'Click a grey…' : 'Pick grey'}
+                                </button>
+                                <HelpTip label="the grey point picker" align="right">{EDIT_HELP.pickGrey}</HelpTip>
+                            </div>
                         </div>
-                        <button
-                            type="button"
-                            className="modal-button modal-button-cancel edit-reset-button"
-                            onClick={() => {
-                                setCrop(clearedCrop());
-                                setTemperature(0);
-                                setTint(0);
-                                setExposure(0);
-                                setBlack(0);
-                                setHighlights(0);
-                                setShadows(0);
-                                setSky(0);
-                                setHorizon(DEFAULT_HORIZON_PERCENT);
-                                setPicking(false);
-                            }}
-                            disabled={isBusy}
-                        >
-                            Reset adjustments
-                        </button>
-                    </div>
-                    <p className="modal-hint edit-hint">
-                        New to any of this? Hover the <strong>?</strong> beside a control and it
-                        says what it does and when to reach for it.
-                    </p>
-                    <p className="modal-hint edit-hint">
-                        Drag on the photo to draw a crop, drag inside it to move, or drag a corner to resize.
-                        Click once outside the box to clear it. Lock the ratio to hold every drag at the
-                        same shape — presets follow the photo, so 3:2 stays upright on a portrait shot.
-                    </p>
+                        {slider({
+                            id: 'edit-temperature', label: 'Temperature', help: EDIT_HELP.temperature,
+                            min: -100, max: 100, step: 1, value: temperature, set: setTemperature,
+                            readout: signed(temperature),
+                        })}
+                        {slider({
+                            id: 'edit-tint', label: 'Tint', help: EDIT_HELP.tint,
+                            min: -100, max: 100, step: 1, value: tint, set: setTint,
+                            readout: signed(tint),
+                        })}
+
+                        <div className="edit-group-row">
+                            <div className="edit-group-heading">
+                                <h3 className="edit-group-title">Crop</h3>
+                            </div>
+                            <span className="edit-crop-summary">{cropped ? cropLabel : 'full frame'}</span>
+                        </div>
+                        <div className="edit-crop-row">
+                            <div className="edit-aspect-controls">
+                                <label className="edit-aspect-lock" htmlFor="edit-aspect-lock">
+                                    <input
+                                        id="edit-aspect-lock"
+                                        type="checkbox"
+                                        checked={aspectLock}
+                                        disabled={isBusy || !image}
+                                        onChange={(e) => applyAspect(e.target.checked, aspectPreset)}
+                                    />
+                                    Lock ratio
+                                </label>
+                                <select
+                                    className="modal-input edit-aspect-select"
+                                    aria-label="Crop aspect ratio"
+                                    value={aspectPreset}
+                                    disabled={isBusy || !image || !aspectLock}
+                                    onChange={(e) => applyAspect(true, e.target.value)}
+                                >
+                                    {ASPECT_PRESETS.map(preset => (
+                                        <option key={preset.value} value={preset.value}>{preset.label}</option>
+                                    ))}
+                                </select>
+                                <div className="edit-view-toggle" role="group" aria-label="Preview">
+                                    <button
+                                        type="button"
+                                        className={!viewCropped ? 'active' : ''}
+                                        aria-pressed={!viewCropped}
+                                        disabled={!cropped || !image}
+                                        onClick={() => setShowCropped(false)}
+                                        title="Show the whole photo, with the crop as a box you can move and resize"
+                                    >
+                                        Full
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className={viewCropped ? 'active' : ''}
+                                        aria-pressed={viewCropped}
+                                        disabled={!cropped || !image}
+                                        onClick={() => setShowCropped(true)}
+                                        title="Show only the cropped photo, filling the preview"
+                                    >
+                                        Cropped
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                        <p className="modal-hint edit-hint">
+                            Drag on the photo to draw a crop, drag inside it to move, or drag a corner
+                            to resize; click once outside the box to clear it. Once cropped the preview
+                            shows just the crop; switch to <strong>Full</strong> to change it. A locked
+                            ratio holds every drag at one shape, and presets follow the photo, so 3:2
+                            stays upright on a portrait shot.
+                        </p>
+                    </section>
+
+                    <section className="edit-column" aria-label="Tone">
+                        <div className="edit-group-row">
+                            <div className="edit-group-heading">
+                                <h3 className="edit-group-title">Tone</h3>
+                                <HelpTip label="the tone controls">{EDIT_HELP.tone}</HelpTip>
+                            </div>
+                        </div>
+                        {slider({
+                            id: 'edit-exposure', label: 'Exposure', help: EDIT_HELP.exposure,
+                            min: -EXPOSURE_RANGE, max: EXPOSURE_RANGE, step: 0.05, value: exposure, set: setExposure,
+                            parse: parseFloat, readout: `${exposure > 0 ? '+' : ''}${exposure.toFixed(2)} EV`,
+                        })}
+                        {slider({
+                            id: 'edit-black', label: 'Black level', help: EDIT_HELP.black,
+                            min: -100, max: 100, step: 1, value: black, set: setBlack,
+                            readout: signed(black),
+                        })}
+                        {slider({
+                            id: 'edit-highlights', label: 'Highlights', help: EDIT_HELP.highlights,
+                            min: -100, max: 100, step: 1, value: highlights, set: setHighlights,
+                            readout: signed(highlights),
+                        })}
+                        {slider({
+                            id: 'edit-shadows', label: 'Shadows', help: EDIT_HELP.shadows,
+                            min: 0, max: 100, step: 1, value: shadows, set: setShadows,
+                            readout: shadows === 0 ? 'off' : `+${shadows}`,
+                        })}
+                        {slider({
+                            id: 'edit-sky', label: 'Sky', help: EDIT_HELP.sky,
+                            min: 0, max: 100, step: 1, value: sky, set: setSky,
+                            readout: sky === 0 ? 'off' : `-${skyPullStops(sky).toFixed(2)} EV`,
+                        })}
+                        {slider({
+                            id: 'edit-horizon', label: 'Horizon', help: EDIT_HELP.horizon,
+                            min: HORIZON_MIN_PERCENT, max: 100, step: 1, value: horizon, set: setHorizon,
+                            readout: horizon >= 100 ? 'whole frame' : `${horizon}%`, disabled: sky === 0,
+                        })}
+                    </section>
                 </div>
 
-                <div className="modal-buttons edit-modal-buttons">
+                <div className="edit-actions">
                     {isEdited && (
                         <button
                             className="modal-button modal-button-confirm edit-revert-button"
@@ -912,8 +957,28 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
                             Revert to Original
                         </button>
                     )}
+                    <button
+                        type="button"
+                        className="modal-button modal-button-cancel edit-reset-button"
+                        onClick={() => {
+                            setCrop(clearedCrop());
+                            setTemperature(0);
+                            setTint(0);
+                            setExposure(0);
+                            setBlack(0);
+                            setHighlights(0);
+                            setShadows(0);
+                            setSky(0);
+                            setHorizon(DEFAULT_HORIZON_PERCENT);
+                            setPicking(false);
+                        }}
+                        disabled={isBusy}
+                    >
+                        Reset adjustments
+                    </button>
+                    <span className="edit-actions-spacer" />
                     <button className="modal-button modal-button-cancel" onClick={onClose} disabled={isBusy}>
-                        Cancel
+                        Cancel<kbd aria-hidden="true">Esc</kbd>
                     </button>
                     <button className="modal-button modal-button-upload" onClick={apply} disabled={isBusy}>
                         {isBusy ? 'Applying...' : 'Apply Edit'}

@@ -3,7 +3,7 @@ import EditModal, {
   EDIT_HELP,
   buildToneLUT, applyHighlights, applySkyPull, applyShadows,
   whiteBalanceGains, greyPointWhiteBalance, skyGradient, skyPullStops, shadowLift,
-  normalizedAspect, fitCropToAspect, rectFromAnchor,
+  normalizedAspect, fitCropToAspect, rectFromAnchor, previewSizes, skyGradientAt,
 } from './EditModal';
 
 // The preview canvas has to show what the backend will write, so the table
@@ -406,5 +406,68 @@ describe('the control help tips', () => {
 
     fireEvent.pointerDown(tip, { pointerType: 'touch' });
     expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+  });
+});
+
+// The editor fills the photo area, so the preview is drawn as large as that
+// area allows and backed at the screen's density, within a cap that keeps a
+// slider drag cheap.
+describe('previewSizes', () => {
+  test('falls back to a modest backing size before the workspace is measured', () => {
+    expect(previewSizes(6000, 4000, null)).toEqual({ display: null, backing: { width: 640, height: 427 } });
+  });
+
+  test('fills the measured area, keeping the photo\'s shape', () => {
+    const { display } = previewSizes(6000, 4000, { width: 1200, height: 600 });
+    expect(display).toEqual({ width: 900, height: 600 });
+  });
+
+  test('backs the display at the screen density, capped on the long side', () => {
+    expect(previewSizes(6000, 4000, { width: 900, height: 600 }, 1).backing).toEqual({ width: 900, height: 600 });
+    expect(previewSizes(6000, 4000, { width: 900, height: 600 }, 2).backing).toEqual({ width: 1800, height: 1200 });
+    expect(previewSizes(6000, 4000, { width: 1800, height: 1200 }, 2).backing).toEqual({ width: 2048, height: 1365 });
+  });
+
+  test('never backs a small photo with more pixels than it has, but still shows it large', () => {
+    const sizes = previewSizes(400, 300, { width: 1200, height: 900 }, 2);
+    expect(sizes.display).toEqual({ width: 1200, height: 900 });
+    expect(sizes.backing).toEqual({ width: 400, height: 300 });
+  });
+});
+
+test('skyGradientAt agrees with skyGradient row for row', () => {
+  for (const horizon of [10, 40, 75, 100]) {
+    for (let y = 0; y < 50; y++) {
+      expect(skyGradientAt((y + 0.5) / 50, horizon)).toBeCloseTo(skyGradient(y, 50, horizon), 12);
+    }
+  }
+});
+
+describe('the Full / Cropped preview switch', () => {
+  const openWith = (initialEdit) => render(
+    <EditModal
+      isOpen
+      onClose={() => { }}
+      onApply={() => { }}
+      onRevert={() => { }}
+      photoName="100_IMG_0001.JPG"
+      directory="session-1"
+      initialEdit={initialEdit}
+      isEdited={Boolean(initialEdit)}
+      isBusy={false}
+    />
+  );
+
+  test('is greyed out while there is no crop', () => {
+    openWith(null);
+    expect(screen.getByRole('button', { name: /^Full$/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /^Cropped$/ })).toBeDisabled();
+  });
+
+  test('sits beside the ratio lock', () => {
+    openWith(null);
+    const lock = screen.getByLabelText(/Lock ratio/i);
+    const toggle = screen.getByRole('group', { name: 'Preview' });
+    expect(lock.closest('.edit-aspect-controls')).toBe(toggle.closest('.edit-aspect-controls'));
   });
 });
