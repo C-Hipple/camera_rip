@@ -31,6 +31,37 @@ const DEFAULT_HORIZON = 100;
 // A drag shorter than this is a click, not a crop, and clears the selection.
 const MIN_CROP = 0.02;
 
+// How long after a crop drag ends the preview waits before switching to the
+// cropped view, so the box is seen where it landed before the view jumps.
+export const CROP_VIEW_DELAY_MS = 250;
+
+// The preview zooms like the review viewer does: the wheel (or a trackpad
+// pinch) zooms about the pointer, from the fitted size up to MAX_EDIT_ZOOM.
+export const MAX_EDIT_ZOOM = 8;
+
+// zoomAbout returns the pan that keeps the point under the pointer still as
+// the zoom goes from `from` to `to`. Points are measured from the preview's
+// centre, which is where the unzoomed photo is centred: a screen point m shows
+// photo point u where m = pan + zoom * u.
+export const zoomAbout = (pan, from, to, point) => {
+    const ratio = to / from;
+    return { x: point.x - (point.x - pan.x) * ratio, y: point.y - (point.y - pan.y) * ratio };
+};
+
+// clampPan keeps a zoomed photo covering the preview: it can be pushed until
+// its edge meets the preview's edge and no further, and an axis on which the
+// zoomed photo still fits stays centred.
+export const clampPan = (pan, zoom, display, area) => {
+    if (zoom <= 1 || !display || !area) return { x: 0, y: 0 };
+    const maxX = Math.max(0, (display.width * zoom - area.width) / 2);
+    const maxY = Math.max(0, (display.height * zoom - area.height) / 2);
+    return { x: clamp(pan.x, -maxX, maxX), y: clamp(pan.y, -maxY, maxY) };
+};
+
+// backingZoom is how much denser the canvas is backed while zoomed in, in
+// powers of two so a scroll only redraws the photo when it crosses a step.
+export const backingZoom = (zoom) => (zoom <= 1 ? 1 : Math.pow(2, Math.ceil(Math.log2(Math.min(zoom, 4)))));
+
 export const EXPOSURE_RANGE = 2;
 
 // Where the horizon starts out — at the bottom edge, so the pull covers the
@@ -396,6 +427,11 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
     // Whether a crop is previewed on its own, filling the workspace, or as a
     // box over the whole photo. Only the full view can draw or move a crop.
     const [showCropped, setShowCropped] = useState(true);
+    // Zoom and pan of the preview; a fitted, centred photo is 1 and {0, 0}.
+    const [zoom, setZoom] = useState(1);
+    const [pan, setPan] = useState({ x: 0, y: 0 });
+    // Held Space turns a drag in the full view into a pan rather than a crop.
+    const spaceHeldRef = useRef(false);
 
     // Armed by the grey-point button; the next click on the photo samples
     // instead of starting a crop.
@@ -409,6 +445,12 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
     const canvasRef = useRef(null);
     const frameRef = useRef(null);
     const dragRef = useRef(null);
+    // The pending switch to the cropped view after a crop drag ends.
+    const cropViewTimerRef = useRef(null);
+    const cancelCropViewTimer = useCallback(() => {
+        clearTimeout(cropViewTimerRef.current);
+        cropViewTimerRef.current = null;
+    }, []);
     // The photo as drawn, before any of the sliders touched it, with the image
     // and size it was drawn at. The picker has to solve against the original
     // colours, not the ones it is looking at, and keeping it means a slider
@@ -433,10 +475,14 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
         setSky(initialEdit?.sky || 0);
         setHorizon(initialEdit?.horizon || DEFAULT_HORIZON_PERCENT);
         setCrop(initialEdit?.crop || null);
+        cancelCropViewTimer();
         setShowCropped(true);
         setImage(null);
         setLoadFailed(false);
-    }, [isOpen, photoName, initialEdit]);
+    }, [isOpen, photoName, initialEdit, cancelCropViewTimer]);
+
+    // Closing the editor mid-delay must not leave a switch to fire later.
+    useEffect(() => cancelCropViewTimer, [cancelCropViewTimer]);
 
     useEffect(() => {
         if (!isOpen || !sourceUrl) return undefined;
@@ -476,7 +522,88 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
     const { x: regionX, y: regionY, w: regionW, h: regionH } = region;
 
     const sizes = previewSizes((image?.naturalWidth || 1) * regionW, (image?.naturalHeight || 1) * regionH, area,
-        typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
+        (typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1) * backingZoom(zoom));
+    // The window-level handlers read the view through this, so they need not
+    // be re-attached on every scroll.
+    const viewRef = useRef(null);
+    viewRef.current = { zoom, pan, display: sizes.display, area };
+
+    // A different photo, or a switch between the full and cropped views, starts
+    // again from the fitted view.
+    useEffect(() => {
+        setZoom(1);
+        setPan({ x: 0, y: 0 });
+    }, [photoName, regionX, regionY, regionW, regionH]);
+
+    // A resize can leave the photo pushed past the preview's edge.
+    const displayWidth = sizes.display?.width;
+    const displayHeight = sizes.display?.height;
+    useEffect(() => {
+        const display = displayWidth ? { width: displayWidth, height: displayHeight } : null;
+        setPan(prev => {
+            const next = clampPan(prev, zoom, display, area);
+            return next.x === prev.x && next.y === prev.y ? prev : next;
+        });
+    }, [zoom, displayWidth, displayHeight, area]);
+
+    const zoomAt = useCallback((target, clientX, clientY) => {
+        const view = viewRef.current;
+        const next = clamp(target, 1, MAX_EDIT_ZOOM);
+        if (!view || next === view.zoom || !previewNode) return;
+        const rect = previewNode.getBoundingClientRect();
+        const point = { x: clientX - (rect.left + rect.width / 2), y: clientY - (rect.top + rect.height / 2) };
+        setZoom(next);
+        setPan(clampPan(zoomAbout(view.pan, view.zoom, next, point), next, view.display, view.area));
+    }, [previewNode]);
+
+    // React's onWheel is passive, so it cannot stop a trackpad pinch (ctrl +
+    // wheel) zooming the whole page; a native listener can, as in PhotoViewer.
+    useEffect(() => {
+        if (!isOpen || !previewNode) return undefined;
+        const handleWheel = (e) => {
+            e.preventDefault();
+            const delta = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+            const sensitivity = e.ctrlKey || e.metaKey ? 0.01 : 0.002;
+            zoomAt(viewRef.current.zoom * Math.exp(-delta * sensitivity), e.clientX, e.clientY);
+        };
+        // Safari reports trackpad pinches as gesture events instead.
+        let gestureStart = 1;
+        const handleGestureStart = (e) => { e.preventDefault(); gestureStart = viewRef.current.zoom; };
+        const handleGestureChange = (e) => { e.preventDefault(); zoomAt(gestureStart * e.scale, e.clientX, e.clientY); };
+        const handleGestureEnd = (e) => e.preventDefault();
+        previewNode.addEventListener('wheel', handleWheel, { passive: false });
+        previewNode.addEventListener('gesturestart', handleGestureStart);
+        previewNode.addEventListener('gesturechange', handleGestureChange);
+        previewNode.addEventListener('gestureend', handleGestureEnd);
+        return () => {
+            previewNode.removeEventListener('wheel', handleWheel);
+            previewNode.removeEventListener('gesturestart', handleGestureStart);
+            previewNode.removeEventListener('gesturechange', handleGestureChange);
+            previewNode.removeEventListener('gestureend', handleGestureEnd);
+        };
+    }, [isOpen, previewNode, zoomAt]);
+
+    // Space held down pans in the full view, where a plain drag crops. Only
+    // while nothing else wants the key: a focused button or field keeps it.
+    useEffect(() => {
+        if (!isOpen) return undefined;
+        const wantsSpace = (target) => target && target.closest && target.closest('button, input, select, textarea, a');
+        const down = (e) => {
+            if (e.code !== 'Space' || wantsSpace(e.target)) return;
+            e.preventDefault();
+            spaceHeldRef.current = true;
+        };
+        const up = (e) => { if (e.code === 'Space') spaceHeldRef.current = false; };
+        const blur = () => { spaceHeldRef.current = false; };
+        window.addEventListener('keydown', down);
+        window.addEventListener('keyup', up);
+        window.addEventListener('blur', blur);
+        return () => {
+            window.removeEventListener('keydown', down);
+            window.removeEventListener('keyup', up);
+            window.removeEventListener('blur', blur);
+        };
+    }, [isOpen]);
     const backingWidth = sizes.backing.width;
     const backingHeight = sizes.backing.height;
 
@@ -624,6 +751,14 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
         const handleMove = (event) => {
             const drag = dragRef.current;
             if (!drag) return;
+            if (drag.mode === 'pan') {
+                const view = viewRef.current;
+                setPan(clampPan({
+                    x: drag.origin.x + event.clientX - drag.start.x,
+                    y: drag.origin.y + event.clientY - drag.start.y,
+                }, view.zoom, view.display, view.area));
+                return;
+            }
             const point = pointAt(event);
             if (drag.mode === 'move') {
                 setCrop({
@@ -638,12 +773,19 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
         };
         const handleUp = () => {
             if (!dragRef.current) return;
+            const wasPan = dragRef.current.mode === 'pan';
             dragRef.current = null;
+            if (wasPan) return;
             // A click rather than a drag means "no crop" — back to the full frame.
             setCrop(current => (current && (current.w < MIN_CROP || current.h < MIN_CROP) ? clearedCrop() : current));
             // Once there is a crop it fills the workspace, so what is judged
-            // from here on is the photo as it will be saved.
-            setShowCropped(true);
+            // from here on is the photo as it will be saved — but only after
+            // a short pause, never while the box is still being dragged.
+            cancelCropViewTimer();
+            cropViewTimerRef.current = setTimeout(() => {
+                cropViewTimerRef.current = null;
+                setShowCropped(true);
+            }, CROP_VIEW_DELAY_MS);
         };
         window.addEventListener('pointermove', handleMove);
         window.addEventListener('pointerup', handleUp);
@@ -651,7 +793,7 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
             window.removeEventListener('pointermove', handleMove);
             window.removeEventListener('pointerup', handleUp);
         };
-    }, [isOpen, pointAt, aspect, clearedCrop]);
+    }, [isOpen, pointAt, aspect, clearedCrop, cancelCropViewTimer]);
 
     useEffect(() => {
         if (!isOpen) return undefined;
@@ -680,9 +822,21 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
             setPicking(false);
             return;
         }
-        // The cropped view is for judging the result; cropping happens in
-        // the full view, where the rest of the photo is there to crop into.
-        if (viewCropped) return;
+        // Zoomed in, a drag pans: always in the cropped view, which is for
+        // looking, and in the full view with the middle button or Space held,
+        // since a plain drag there draws the crop.
+        const wantsPan = viewCropped || event.button === 1 || spaceHeldRef.current;
+        if (wantsPan) {
+            if (zoom > 1) {
+                dragRef.current = { mode: 'pan', start: { x: event.clientX, y: event.clientY }, origin: pan };
+            }
+            return;
+        }
+
+        // A drag is starting: hold the full view until it has finished, so a
+        // fresh crop doesn't zoom in under the pointer as soon as it has size.
+        cancelCropViewTimer();
+        setShowCropped(false);
 
         const handle = event.target.dataset && event.target.dataset.handle;
         const current = crop || FULL_CROP;
@@ -767,8 +921,19 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
                     Editing <span className="edit-workspace-name">{photoName}</span>
                 </h2>
                 <span className="edit-workspace-hint">
-                    Hover a <strong>?</strong> to learn what a control does. Drag on the full photo to crop.
+                    Hover a <strong>?</strong> to learn what a control does. Drag on the full photo to
+                    crop; scroll to zoom, then drag (or hold Space in the full view) to pan.
                 </span>
+                {zoom > 1 && (
+                    <button
+                        type="button"
+                        className="edit-zoom-reset"
+                        onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }}
+                        title="Back to the whole photo fitted to the preview"
+                    >
+                        {Math.round(zoom * 100)}% · Fit
+                    </button>
+                )}
             </div>
 
             <div className="edit-preview" ref={setPreviewNode}>
@@ -776,10 +941,16 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
                     <p className="edit-preview-message">Could not load this photo for editing.</p>
                 ) : (
                     <div
-                        className={`edit-canvas-frame ${picking ? 'picking' : ''} ${sizes.display ? 'sized' : ''} ${viewCropped ? 'cropped-view' : ''}`}
+                        className={`edit-canvas-frame ${picking ? 'picking' : ''} ${sizes.display ? 'sized' : ''} ${viewCropped ? 'cropped-view' : ''} ${zoom > 1 ? 'zoomed' : ''}`}
                         ref={frameRef}
                         onPointerDown={handlePointerDown}
-                        style={sizes.display && image ? { width: sizes.display.width, height: sizes.display.height } : undefined}
+                        // Middle-dragging pans; without this the browser starts autoscroll.
+                        onMouseDown={(e) => { if (e.button === 1) e.preventDefault(); }}
+                        style={{
+                            ...(sizes.display && image ? { width: sizes.display.width, height: sizes.display.height } : {}),
+                            ...(zoom > 1 ? { transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` } : {}),
+                            '--edit-zoom': zoom,
+                        }}
                     >
                         <canvas ref={canvasRef} className="edit-canvas" />
                         {sky > 0 && horizonInView && (
@@ -880,7 +1051,7 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
                                         className={!viewCropped ? 'active' : ''}
                                         aria-pressed={!viewCropped}
                                         disabled={!cropped || !image}
-                                        onClick={() => setShowCropped(false)}
+                                        onClick={() => { cancelCropViewTimer(); setShowCropped(false); }}
                                         title="Show the whole photo, with the crop as a box you can move and resize"
                                     >
                                         Full
@@ -890,7 +1061,7 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
                                         className={viewCropped ? 'active' : ''}
                                         aria-pressed={viewCropped}
                                         disabled={!cropped || !image}
-                                        onClick={() => setShowCropped(true)}
+                                        onClick={() => { cancelCropViewTimer(); setShowCropped(true); }}
                                         title="Show only the cropped photo, filling the preview"
                                     >
                                         Cropped

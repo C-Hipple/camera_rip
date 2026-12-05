@@ -1,9 +1,10 @@
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, act } from '@testing-library/react';
 import EditModal, {
   EDIT_HELP,
   buildToneLUT, applyHighlights, applySkyPull, applyShadows,
   whiteBalanceGains, greyPointWhiteBalance, skyGradient, skyPullStops, shadowLift,
   normalizedAspect, fitCropToAspect, rectFromAnchor, previewSizes, skyGradientAt,
+  CROP_VIEW_DELAY_MS, zoomAbout, clampPan, backingZoom,
 } from './EditModal';
 
 // The preview canvas has to show what the backend will write, so the table
@@ -469,5 +470,114 @@ describe('the Full / Cropped preview switch', () => {
     const lock = screen.getByLabelText(/Lock ratio/i);
     const toggle = screen.getByRole('group', { name: 'Preview' });
     expect(lock.closest('.edit-aspect-controls')).toBe(toggle.closest('.edit-aspect-controls'));
+  });
+});
+
+describe('zooming the preview', () => {
+  test('zoomAbout keeps the point under the pointer still', () => {
+    const point = { x: 120, y: -40 };
+    const pan = zoomAbout({ x: 0, y: 0 }, 1, 2.5, point);
+    // The photo point under the pointer before and after: (m - pan) / zoom.
+    expect((point.x - pan.x) / 2.5).toBeCloseTo(point.x / 1, 10);
+    expect((point.y - pan.y) / 2.5).toBeCloseTo(point.y / 1, 10);
+  });
+
+  test('clampPan stops the photo at the preview edge and centres it when fitted', () => {
+    const display = { width: 900, height: 600 };
+    const area = { width: 1000, height: 600 };
+    expect(clampPan({ x: 500, y: 500 }, 1, display, area)).toEqual({ x: 0, y: 0 });
+    // At 2x the photo is 1800 x 1200 in a 1000 x 600 box: 400 and 300 to spare.
+    expect(clampPan({ x: 500, y: -500 }, 2, display, area)).toEqual({ x: 400, y: -300 });
+    expect(clampPan({ x: 10, y: 20 }, 2, display, area)).toEqual({ x: 10, y: 20 });
+  });
+
+  test('backingZoom steps in powers of two up to 4', () => {
+    expect([0.5, 1, 1.2, 2, 2.1, 3.9, 8].map(backingZoom)).toEqual([1, 1, 2, 2, 4, 4, 4]);
+  });
+});
+
+// jsdom never loads images, so the editor would sit on "Loading preview" and
+// refuse every pointer; this stands in a photo that loads at once.
+describe('with a loaded photo', () => {
+  const RealImage = global.Image;
+  beforeEach(() => {
+    global.Image = class {
+      constructor() { this.naturalWidth = 4000; this.naturalHeight = 3000; }
+      set src(value) { this._src = value; setTimeout(() => this.onload && this.onload(), 0); }
+      get src() { return this._src; }
+    };
+    jest.useFakeTimers();
+    // The frame has no layout in jsdom; give it one so pointer positions map
+    // onto the photo.
+    jest.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(
+      () => ({ left: 0, top: 0, width: 400, height: 300, right: 400, bottom: 300, x: 0, y: 0 }));
+  });
+  afterEach(() => {
+    global.Image = RealImage;
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+
+  const openLoaded = async () => {
+    const utils = render(
+      <EditModal isOpen onClose={() => { }} onApply={() => { }} onRevert={() => { }}
+        photoName="100_IMG_0001.JPG" directory="session-1" initialEdit={null} isEdited={false} isBusy={false} />
+    );
+    await act(async () => { jest.advanceTimersByTime(1); });
+    return utils;
+  };
+
+  test('a new crop only fills the preview a moment after the drag ends', async () => {
+    const { container } = await openLoaded();
+    const frame = container.querySelector('.edit-canvas-frame');
+    const croppedButton = screen.getByRole('button', { name: /^Cropped$/ });
+
+    fireEvent.pointerDown(frame, { clientX: 40, clientY: 30 });
+    fireEvent.pointerMove(window, { clientX: 200, clientY: 150 });
+    // Mid-drag the crop has size, but the view stays on the whole photo.
+    expect(frame).not.toHaveClass('cropped-view');
+    expect(container.querySelector('.edit-crop-box')).toBeInTheDocument();
+
+    fireEvent.pointerMove(window, { clientX: 300, clientY: 240 });
+    fireEvent.pointerUp(window);
+    expect(container.querySelector('.edit-canvas-frame')).not.toHaveClass('cropped-view');
+
+    act(() => { jest.advanceTimersByTime(CROP_VIEW_DELAY_MS - 1); });
+    expect(container.querySelector('.edit-canvas-frame')).not.toHaveClass('cropped-view');
+    act(() => { jest.advanceTimersByTime(1); });
+    expect(container.querySelector('.edit-canvas-frame')).toHaveClass('cropped-view');
+    expect(croppedButton).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  test('starting another drag before the pause is up cancels the switch', async () => {
+    const { container } = await openLoaded();
+    const frame = container.querySelector('.edit-canvas-frame');
+    fireEvent.pointerDown(frame, { clientX: 40, clientY: 30 });
+    fireEvent.pointerMove(window, { clientX: 300, clientY: 240 });
+    fireEvent.pointerUp(window);
+    act(() => { jest.advanceTimersByTime(CROP_VIEW_DELAY_MS / 2); });
+
+    // Grab a corner again while still in the full view.
+    fireEvent.pointerDown(container.querySelector('.edit-crop-handle.se'), { clientX: 300, clientY: 240 });
+    act(() => { jest.advanceTimersByTime(CROP_VIEW_DELAY_MS); });
+    expect(container.querySelector('.edit-canvas-frame')).not.toHaveClass('cropped-view');
+    fireEvent.pointerUp(window);
+    act(() => { jest.advanceTimersByTime(CROP_VIEW_DELAY_MS); });
+    expect(container.querySelector('.edit-canvas-frame')).toHaveClass('cropped-view');
+  });
+
+  test('the mouse wheel zooms the preview, and Fit puts it back', async () => {
+    const { container } = await openLoaded();
+    const preview = container.querySelector('.edit-preview');
+    const wheel = new WheelEvent('wheel', { deltaY: -300, clientX: 200, clientY: 150, bubbles: true, cancelable: true });
+    act(() => { preview.dispatchEvent(wheel); });
+    // The page itself must not scroll or zoom.
+    expect(wheel.defaultPrevented).toBe(true);
+    const frame = container.querySelector('.edit-canvas-frame');
+    expect(frame).toHaveClass('zoomed');
+    expect(frame.style.transform).toMatch(/scale\(1\.8/);
+
+    fireEvent.click(screen.getByRole('button', { name: /Fit/ }));
+    expect(container.querySelector('.edit-canvas-frame')).not.toHaveClass('zoomed');
   });
 });
