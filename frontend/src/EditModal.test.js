@@ -3,7 +3,7 @@ import EditModal, {
   EDIT_HELP,
   buildToneLUT, applyHighlights, applySkyPull, applyShadows,
   whiteBalanceGains, greyPointWhiteBalance, skyGradient, skyPullStops, shadowLift,
-  normalizedAspect, fitCropToAspect, rectFromAnchor, previewSizes,
+  normalizedAspect, fitCropToAspect, rectFromAnchor, previewSizes, skyGradientAt,
 } from './EditModal';
 
 // The preview canvas has to show what the backend will write, so the table
@@ -432,5 +432,42 @@ describe('previewSizes', () => {
     const sizes = previewSizes(400, 300, { width: 1200, height: 900 }, 2);
     expect(sizes.display).toEqual({ width: 1200, height: 900 });
     expect(sizes.backing).toEqual({ width: 400, height: 300 });
+  });
+});
+
+test('skyGradientAt agrees with skyGradient row for row', () => {
+  for (const horizon of [10, 40, 75, 100]) {
+    for (let y = 0; y < 50; y++) {
+      expect(skyGradientAt((y + 0.5) / 50, horizon)).toBeCloseTo(skyGradient(y, 50, horizon), 12);
+    }
+  }
+});
+
+describe('the Full / Cropped preview switch', () => {
+  const openWith = (initialEdit) => render(
+    <EditModal
+      isOpen
+      onClose={() => { }}
+      onApply={() => { }}
+      onRevert={() => { }}
+      photoName="100_IMG_0001.JPG"
+      directory="session-1"
+      initialEdit={initialEdit}
+      isEdited={Boolean(initialEdit)}
+      isBusy={false}
+    />
+  );
+
+  test('is greyed out while there is no crop', () => {
+    openWith(null);
+    expect(screen.getByRole('button', { name: /^Full$/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /^Cropped$/ })).toBeDisabled();
+  });
+
+  test('sits beside the ratio lock', () => {
+    openWith(null);
+    const lock = screen.getByLabelText(/Lock ratio/i);
+    const toggle = screen.getByRole('group', { name: 'Preview' });
+    expect(lock.closest('.edit-aspect-controls')).toBe(toggle.closest('.edit-aspect-controls'));
   });
 });

@@ -274,6 +274,45 @@
     cursor: crosshair;
 }
 
+/* The cropped view is for looking, not cropping, so it drops the crosshair
+   unless the grey picker is armed. */
+.edit-canvas-frame.cropped-view:not(.picking) {
+    cursor: default;
+}
+
+/* Full / Cropped: a two-way switch beside the ratio lock, greyed out until
+   there is a crop to switch between. */
+.edit-view-toggle {
+    display: inline-flex;
+    border: 1px solid #665c54;
+    border-radius: 5px;
+    overflow: hidden;
+}
+
+.edit-view-toggle button {
+    padding: 5px 10px;
+    font-size: 0.85rem;
+    border: none;
+    background-color: #3c3836;
+    color: #ebdbb2;
+    cursor: pointer;
+}
+
+.edit-view-toggle button + button {
+    border-left: 1px solid #665c54;
+}
+
+.edit-view-toggle button.active {
+    background-color: #d79921;
+    /* Gruvbox Yellow */
+    color: #282828;
+}
+
+.edit-view-toggle button:disabled {
+    cursor: not-allowed;
+    opacity: 0.45;
+}
+
 /* Tone follows the last Colour slider, and needs the air the first heading
    gets above it. */
 .edit-slider-row + .edit-group-row {

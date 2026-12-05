@@ -127,8 +127,15 @@ export const greyPointWhiteBalance = (r, g, b) => {
 // both places.
 export const skyGradient = (y, height, horizon) => {
     if (height <= 0) return 0;
+    return skyGradientAt((y + 0.5) / height, horizon);
+};
+
+// skyGradientAt is skyGradient for a point given as a fraction of the full
+// photo's height, which is what the cropped preview has to ask for: its rows
+// are a slice of the photo, and the gradient belongs to the whole of it.
+export const skyGradientAt = (fraction, horizon) => {
     const edge = clamp01(horizon / 100);
-    return 1 - smoothstep(edge, edge + SKY_FEATHER, (y + 0.5) / height);
+    return 1 - smoothstep(edge, edge + SKY_FEATHER, fraction);
 };
 
 // skyPullStops turns the slider into stops of exposure taken off the sky. It
@@ -386,6 +393,9 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
     // shape only needs checking once, the way the gallery album stays picked.
     const [aspectLock, setAspectLock] = useState(false);
     const [aspectPreset, setAspectPreset] = useState('original');
+    // Whether a crop is previewed on its own, filling the workspace, or as a
+    // box over the whole photo. Only the full view can draw or move a crop.
+    const [showCropped, setShowCropped] = useState(true);
 
     // Armed by the grey-point button; the next click on the photo samples
     // instead of starting a crop.
@@ -423,6 +433,7 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
         setSky(initialEdit?.sky || 0);
         setHorizon(initialEdit?.horizon || DEFAULT_HORIZON_PERCENT);
         setCrop(initialEdit?.crop || null);
+        setShowCropped(true);
         setImage(null);
         setLoadFailed(false);
     }, [isOpen, photoName, initialEdit]);
@@ -458,7 +469,13 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
         return () => observer.disconnect();
     }, [isOpen, previewNode]);
 
-    const sizes = previewSizes(image?.naturalWidth, image?.naturalHeight, area,
+    // What the preview shows: the crop on its own once there is one (unless the
+    // full view was asked for), else the whole photo.
+    const viewCropped = Boolean(image) && showCropped && !isFullCrop(crop);
+    const region = viewCropped ? crop : FULL_CROP;
+    const { x: regionX, y: regionY, w: regionW, h: regionH } = region;
+
+    const sizes = previewSizes((image?.naturalWidth || 1) * regionW, (image?.naturalHeight || 1) * regionH, area,
         typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
     const backingWidth = sizes.backing.width;
     const backingHeight = sizes.backing.height;
@@ -480,15 +497,24 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
         }
         if (!ctx) return;
 
+        // Only the part of the photo on show is drawn, at the backing size, so
+        // a small crop is previewed as sharply as the whole frame is.
+        const nw = image.naturalWidth || 1;
+        const nh = image.naturalHeight || 1;
+        const drawRegion = (target) => target.drawImage(
+            image, regionX * nw, regionY * nh, regionW * nw, regionH * nh, 0, 0, width, height);
+
         try {
             const cached = sourceFrameRef.current;
             let frame;
-            if (cached && cached.image === image && cached.frame.width === width && cached.frame.height === height) {
+            const regionKey = `${regionX},${regionY},${regionW},${regionH}`;
+            if (cached && cached.image === image && cached.regionKey === regionKey &&
+                cached.frame.width === width && cached.frame.height === height) {
                 frame = cached.frame;
             } else {
-                ctx.drawImage(image, 0, 0, width, height);
+                drawRegion(ctx);
                 frame = ctx.getImageData(0, 0, width, height);
-                sourceFrameRef.current = { image, frame };
+                sourceFrameRef.current = { image, regionKey, frame };
             }
             if (exposure === 0 && black === 0 && highlights === 0 &&
                 shadows === 0 && sky === 0 && temperature === 0 && tint === 0) {
@@ -512,7 +538,9 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
             for (let y = 0; y < height; y++) {
                 let luts = base;
                 if (pull) {
-                    const weight = skyGradient(y, height, horizon);
+                    // Rows are measured against the whole photo, as the
+                    // backend grades it before cropping.
+                    const weight = skyGradientAt(regionY + ((y + 0.5) / height) * regionH, horizon);
                     if (weight > 0) {
                         if (weight !== gradedFor) {
                             graded = buildRowLUTs(settings, pull * weight);
@@ -534,9 +562,10 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
             // A tainted canvas can't be read back; the preview then shows the
             // photo unadjusted rather than nothing at all.
             sourceFrameRef.current = null;
-            ctx.drawImage(image, 0, 0, width, height);
+            drawRegion(ctx);
         }
-    }, [image, backingWidth, backingHeight, temperature, tint, exposure, black, highlights, shadows, sky, horizon]);
+    }, [image, backingWidth, backingHeight, regionX, regionY, regionW, regionH,
+        temperature, tint, exposure, black, highlights, shadows, sky, horizon]);
 
     // sampleGrey reads a small patch of the untouched photo around a point and
     // sets the white balance that turns it neutral. A patch rather than a single
@@ -612,6 +641,9 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
             dragRef.current = null;
             // A click rather than a drag means "no crop" — back to the full frame.
             setCrop(current => (current && (current.w < MIN_CROP || current.h < MIN_CROP) ? clearedCrop() : current));
+            // Once there is a crop it fills the workspace, so what is judged
+            // from here on is the photo as it will be saved.
+            setShowCropped(true);
         };
         window.addEventListener('pointermove', handleMove);
         window.addEventListener('pointerup', handleUp);
@@ -648,6 +680,9 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
             setPicking(false);
             return;
         }
+        // The cropped view is for judging the result; cropping happens in
+        // the full view, where the rest of the photo is there to crop into.
+        if (viewCropped) return;
 
         const handle = event.target.dataset && event.target.dataset.handle;
         const current = crop || FULL_CROP;
@@ -688,6 +723,10 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
 
     const box = crop || FULL_CROP;
     const cropped = !isFullCrop(crop);
+    // The horizon is placed on the whole photo; in the cropped view it is
+    // shown where it falls within the crop, if it falls within it at all.
+    const horizonTop = (horizon / 100 - region.y) / region.h;
+    const horizonInView = horizon < 100 && horizonTop > 0 && horizonTop < 1;
     const cropLabel = image
         ? `${Math.max(1, Math.round(box.w * image.naturalWidth))} × ${Math.max(1, Math.round(box.h * image.naturalHeight))} px`
         : '—';
@@ -728,7 +767,7 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
                     Editing <span className="edit-workspace-name">{photoName}</span>
                 </h2>
                 <span className="edit-workspace-hint">
-                    Hover a <strong>?</strong> to learn what a control does. Drag on the photo to crop.
+                    Hover a <strong>?</strong> to learn what a control does. Drag on the full photo to crop.
                 </span>
             </div>
 
@@ -737,22 +776,22 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
                     <p className="edit-preview-message">Could not load this photo for editing.</p>
                 ) : (
                     <div
-                        className={`edit-canvas-frame ${picking ? 'picking' : ''} ${sizes.display ? 'sized' : ''}`}
+                        className={`edit-canvas-frame ${picking ? 'picking' : ''} ${sizes.display ? 'sized' : ''} ${viewCropped ? 'cropped-view' : ''}`}
                         ref={frameRef}
                         onPointerDown={handlePointerDown}
                         style={sizes.display && image ? { width: sizes.display.width, height: sizes.display.height } : undefined}
                     >
                         <canvas ref={canvasRef} className="edit-canvas" />
-                        {sky > 0 && horizon < 100 && (
+                        {sky > 0 && horizonInView && (
                             <div
                                 className="edit-horizon-guide"
-                                style={{ top: `${horizon}%` }}
+                                style={{ top: `${horizonTop * 100}%` }}
                                 aria-hidden="true"
                             >
                                 <span className="edit-horizon-label">horizon</span>
                             </div>
                         )}
-                        {image && (
+                        {image && !viewCropped && (
                             <div
                                 className={`edit-crop-box ${cropped ? '' : 'full-frame'}`}
                                 data-crop-box="true"
@@ -835,13 +874,36 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
                                         <option key={preset.value} value={preset.value}>{preset.label}</option>
                                     ))}
                                 </select>
+                                <div className="edit-view-toggle" role="group" aria-label="Preview">
+                                    <button
+                                        type="button"
+                                        className={!viewCropped ? 'active' : ''}
+                                        aria-pressed={!viewCropped}
+                                        disabled={!cropped || !image}
+                                        onClick={() => setShowCropped(false)}
+                                        title="Show the whole photo, with the crop as a box you can move and resize"
+                                    >
+                                        Full
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className={viewCropped ? 'active' : ''}
+                                        aria-pressed={viewCropped}
+                                        disabled={!cropped || !image}
+                                        onClick={() => setShowCropped(true)}
+                                        title="Show only the cropped photo, filling the preview"
+                                    >
+                                        Cropped
+                                    </button>
+                                </div>
                             </div>
                         </div>
                         <p className="modal-hint edit-hint">
                             Drag on the photo to draw a crop, drag inside it to move, or drag a corner
-                            to resize; click once outside the box to clear it. A locked ratio holds every
-                            drag at one shape, and presets follow the photo, so 3:2 stays upright on a
-                            portrait shot.
+                            to resize; click once outside the box to clear it. Once cropped the preview
+                            shows just the crop; switch to <strong>Full</strong> to change it. A locked
+                            ratio holds every drag at one shape, and presets follow the photo, so 3:2
+                            stays upright on a portrait shot.
                         </p>
                     </section>
 
