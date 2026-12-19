@@ -8,6 +8,8 @@ import RenameModal from './RenameModal';
 import GalleryUploadModal from './GalleryUploadModal';
 import { captureVideoFrame, findViewerVideo } from './videoFrame';
 import EditModal from './EditModal';
+import GifModal from './GifModal';
+import { readNDJSON } from './ndjson';
 
 const API_URL = process.env.REACT_APP_API_URL || 'http://localhost:5001';
 
@@ -106,34 +108,6 @@ const prunePendingSelections = (directories) => {
     } catch (e) { /* best-effort */ }
 };
 
-// Long-running backend jobs (an import, a focus check) stream newline-delimited
-// JSON progress events. Hands each event to onEvent as it arrives.
-const readNDJSON = async (response, onEvent) => {
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    const handleLine = (line) => {
-        if (!line.trim()) return;
-        try {
-            onEvent(JSON.parse(line));
-        } catch (e) {
-            // Ignore malformed lines
-        }
-    };
-    for (; ;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let newlineIndex;
-        while ((newlineIndex = buffer.indexOf('\n')) >= 0) {
-            handleLine(buffer.slice(0, newlineIndex));
-            buffer = buffer.slice(newlineIndex + 1);
-        }
-    }
-    // Handle any trailing buffered line without a newline.
-    handleLine(buffer + decoder.decode());
-};
-
 // Sessions read "2025-12-11 Holiday Party (12 / 200)" in the selector: how many
 // of the folder's photos made it into its selected/ folder, so an old import's
 // yield is visible without opening it.
@@ -141,6 +115,8 @@ const formatDirectoryLabel = (dir) => `${dir.name} (${dir.selected_count} / ${di
 
 // Photos in no scene look themselves up in this rather than a fresh Map.
 const NO_SCENES = new Map();
+// Likewise when no photo is a GIF frame.
+const NO_GIF_FRAMES = new Map();
 
 // Where each photo stands in its scene, for the photos that share one: the
 // scene's members still in the session, in film strip order, the photo's
@@ -251,6 +227,11 @@ function App() {
     // film strip order. Photos in none of them share their moment with no
     // other.
     const [scenes, setScenes] = useState([]);
+    // Photos picked as the frames of an animated GIF (g). A separate pick from
+    // selecting for save: a burst's frames make a GIF whether or not any of
+    // them is a keeper. They play in film strip order, not the order picked.
+    const [gifFrames, setGifFrames] = useState(() => new Set());
+    const [showGifModal, setShowGifModal] = useState(false);
     // Progress of a running focus check, {checked, total}; null when idle.
     const [blurCheck, setBlurCheck] = useState(null);
     // Aborts the running focus check, if any.
@@ -675,6 +656,44 @@ function App() {
             return next;
         });
     }, [sceneOf, selectedPhotos, savedPhotos, deletedPhotos, handleDeletion]);
+
+    // Add the photo to the GIF's frames, or take it out. Videos can't be frames.
+    const toggleGifFrame = useCallback((photoName) => {
+        if (!photoName || isVideo(photoName)) return;
+        setGifFrames(prev => {
+            const next = new Set(prev);
+            if (next.has(photoName)) next.delete(photoName); else next.add(photoName);
+            return next;
+        });
+    }, []);
+
+    // Shift+G: a whole burst at once. Adds every photo in the scene, or takes
+    // them all out again when they are all in already; outside a scene it is g.
+    const toggleSceneGif = useCallback((photoName) => {
+        const scene = sceneOf.get(photoName);
+        if (!scene) {
+            toggleGifFrame(photoName);
+            return;
+        }
+        const members = scene.members.filter(name => !isVideo(name));
+        setGifFrames(prev => {
+            const next = new Set(prev);
+            if (members.every(name => next.has(name))) {
+                members.forEach(name => next.delete(name));
+            } else {
+                members.forEach(name => next.add(name));
+            }
+            return next;
+        });
+    }, [sceneOf, toggleGifFrame]);
+
+    const removeGifFrame = useCallback((photoName) => {
+        setGifFrames(prev => {
+            const next = new Set(prev);
+            next.delete(photoName);
+            return next;
+        });
+    }, []);
 
     const handleSave = () => {
         const toastId = toast.loading("Saving...")
@@ -1147,9 +1166,17 @@ function App() {
             return photos.filter(photo => selectedPhotos.has(photo) || savedPhotos.has(photo));
         } else if (carouselFilter === 'deleted') {
             return photos.filter(photo => deletedPhotos.has(photo));
+        } else if (carouselFilter === 'gif') {
+            return photos.filter(photo => gifFrames.has(photo));
         }
         return photos;
-    }, [photos, carouselFilter, selectedPhotos, savedPhotos, deletedPhotos]);
+    }, [photos, carouselFilter, selectedPhotos, savedPhotos, deletedPhotos, gifFrames]);
+
+    // The GIF's frames in film strip order, which is capture order, and each
+    // one's place in it for the badge on its thumbnail. Built from the photo
+    // list, so a frame deleted from disk drops out by itself.
+    const gifOrder = React.useMemo(() => photos.filter(photo => gifFrames.has(photo)), [photos, gifFrames]);
+    const gifIndex = React.useMemo(() => new Map(gifOrder.map((name, i) => [name, i + 1])), [gifOrder]);
 
     // Calculate counts for each filter option
     const filterCounts = React.useMemo(() => {
@@ -1158,9 +1185,10 @@ function App() {
         return {
             all: photos.length,
             selected: selectedCount,
-            deleted: deletedCount
+            deleted: deletedCount,
+            gif: photos.filter(photo => gifFrames.has(photo)).length,
         };
-    }, [photos, selectedPhotos, savedPhotos, deletedPhotos]);
+    }, [photos, selectedPhotos, savedPhotos, deletedPhotos, gifFrames]);
 
     // Share of the SD card in use, for the sidebar capacity meter.
     const sdUsedPercent = sdSpace && sdSpace.total_bytes > 0
@@ -1231,6 +1259,8 @@ function App() {
     // editor with it, since the photo it was editing belongs to the old one.
     useEffect(() => {
         setEditPhoto(null);
+        setGifFrames(new Set());
+        setShowGifModal(false);
     }, [currentDirectory]);
 
     useEffect(() => {
@@ -1240,6 +1270,8 @@ function App() {
             if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
             // The editor owns the keyboard while it is open (it handles Escape)
             if (editPhoto) return;
+            // ...and so does the GIF maker (it handles Escape).
+            if (showGifModal) return;
             if (filteredPhotos.length === 0) return;
             const currentPhotoName = filteredPhotos[currentIndex];
 
@@ -1253,6 +1285,10 @@ function App() {
                 handleDeletion(currentPhotoName, !deletedPhotos.has(currentPhotoName));
             } else if (e.key === 'o') {
                 toggleSceneOthers(currentPhotoName);
+            } else if (e.key === 'G' || (e.key === 'g' && e.shiftKey)) {
+                toggleSceneGif(currentPhotoName);
+            } else if (e.key === 'g') {
+                toggleGifFrame(currentPhotoName);
             } else if (e.key === 'h') {
                 if (isFullscreen) return; // Pin-to-compare disabled in fullscreen
                 setCompareOriginal(false);
@@ -1295,7 +1331,7 @@ function App() {
         return () => {
             window.removeEventListener('keydown', handleKeyDown);
         };
-    }, [currentIndex, filteredPhotos, handleSelection, handleDeletion, toggleSceneOthers, toggleWholeScene, navigate, pinnedPhoto, deletedPhotos, isFullscreen, editPhoto, edits, compareOriginal, openEditor]);
+    }, [currentIndex, filteredPhotos, handleSelection, handleDeletion, toggleSceneOthers, toggleWholeScene, toggleGifFrame, toggleSceneGif, navigate, pinnedPhoto, deletedPhotos, isFullscreen, editPhoto, showGifModal, edits, compareOriginal, openEditor]);
 
     const currentPhotoName = filteredPhotos.length > 0 && currentIndex < filteredPhotos.length
         ? filteredPhotos[currentIndex]
@@ -1348,6 +1384,25 @@ function App() {
                 : <>Mark Scene ({wholeSceneCount}) for Deletion<kbd aria-hidden="true">D</kbd></>}
         </button>
     );
+    // Whether the photo on screen is one of the GIF's frames, and the button
+    // that puts it in or takes it out (g). Both bars carry it.
+    const isGifFrame = currentPhotoName ? gifFrames.has(currentPhotoName) : false;
+    const gifFrameButton = (
+        <button
+            onClick={() => toggleGifFrame(currentPhotoName)}
+            disabled={!currentPhotoName || isVideo(currentPhotoName)}
+            className={`gif-frame-button ${isGifFrame ? 'active' : ''}`}
+            title={!currentPhotoName || isVideo(currentPhotoName)
+                ? 'Videos cannot be GIF frames'
+                : isGifFrame
+                    ? `Take this photo out of the GIF (g). Shift+G does a whole scene.`
+                    : `Add this photo to the GIF's frames (g). Shift+G adds its whole scene. This is separate from selecting it.`}>
+            {isGifFrame
+                ? <>In GIF #{gifIndex.get(currentPhotoName)}<kbd aria-hidden="true">g</kbd></>
+                : <>Add to GIF<kbd aria-hidden="true">g</kbd></>}
+        </button>
+    );
+
     // The desktop bar and the fullscreen bar carry the same buttons.
     const sceneOthersButton = canMarkSceneOthers && (
         <button
@@ -1513,6 +1568,7 @@ function App() {
                                 title={canEditCurrent ? 'Crop, white balance, exposure, sky balance and masks (e)' : 'RAW files cannot be edited'}>
                                 Edit<kbd aria-hidden="true">e</kbd>{isEdited && <span className="button-mark">✎</span>}
                             </button>
+                            {gifFrameButton}
                             {canUploadToGallery && (
                                 <button
                                     onClick={() => openGalleryUpload(currentPhotoName)}
@@ -1587,6 +1643,15 @@ function App() {
                 playerInfo={galleryPlayerInfo}
                 progress={galleryProgress}
                 onCancelUpload={isVideo(galleryUploadPhoto) ? cancelGalleryUpload : undefined}
+            />
+            <GifModal
+                isOpen={showGifModal}
+                onClose={() => setShowGifModal(false)}
+                directory={currentDirectory}
+                frames={gifOrder}
+                versions={photoVersions}
+                onRemoveFrame={removeGifFrame}
+                onClear={() => setGifFrames(new Set())}
             />
 
             <div className={`bottom-left-controls ${isSidebarCollapsed ? 'collapsed' : ''}`}>
@@ -1863,6 +1928,9 @@ function App() {
                                         <option value="all">All Images ({filterCounts.all})</option>
                                         <option value="selected">Selected Only ({filterCounts.selected})</option>
                                         <option value="deleted">Marked for Deletion ({filterCounts.deleted})</option>
+                                        {(filterCounts.gif > 0 || carouselFilter === 'gif') && (
+                                            <option value="gif">GIF Frames ({filterCounts.gif})</option>
+                                        )}
                                     </select>
                                     <span className="thumbnail-view-count">{filteredPhotos.length} photo{filteredPhotos.length !== 1 ? 's' : ''}</span>
                                 </div>
@@ -1881,17 +1949,20 @@ function App() {
                                         edits={edits}
                                         photoVersions={photoVersions}
                                         sceneOf={sceneOf}
+                                        gifIndex={gifIndex}
                                     />
                                 ) : (
                                     <div className="empty-filter-message">
                                         <h2>
                                             {carouselFilter === 'selected' ? 'No Selected Photos' :
                                                 carouselFilter === 'deleted' ? 'No Photos Marked for Deletion' :
+                                                carouselFilter === 'gif' ? 'No GIF Frames' :
                                                     'No Photos'}
                                         </h2>
                                         <p>
                                             {carouselFilter === 'selected' ? 'Switch to "All Images" or select some photos to view them here.' :
                                                 carouselFilter === 'deleted' ? 'Switch to "All Images" or mark some photos for deletion to view them here.' :
+                                                carouselFilter === 'gif' ? 'Switch to "All Images" and press g on the photos to put in a GIF.' :
                                                     'No photos available.'}
                                         </p>
                                     </div>
@@ -1985,11 +2056,13 @@ function App() {
                                             <h2>
                                                 {carouselFilter === 'selected' ? 'No Selected Photos' :
                                                     carouselFilter === 'deleted' ? 'No Photos Marked for Deletion' :
+                                                carouselFilter === 'gif' ? 'No GIF Frames' :
                                                         'No Photos'}
                                             </h2>
                                             <p>
                                                 {carouselFilter === 'selected' ? 'Switch to "All Images" or select some photos to view them here.' :
                                                     carouselFilter === 'deleted' ? 'Switch to "All Images" or mark some photos for deletion to view them here.' :
+                                                carouselFilter === 'gif' ? 'Switch to "All Images" and press g on the photos to put in a GIF.' :
                                                         'No photos available.'}
                                             </p>
                                         </div>
@@ -2005,6 +2078,9 @@ function App() {
                                             <option value="all">All Images ({filterCounts.all})</option>
                                             <option value="selected">Selected Only ({filterCounts.selected})</option>
                                             <option value="deleted">Marked for Deletion ({filterCounts.deleted})</option>
+                                        {(filterCounts.gif > 0 || carouselFilter === 'gif') && (
+                                            <option value="gif">GIF Frames ({filterCounts.gif})</option>
+                                        )}
                                         </select>
                                     </div>
                                     {filteredPhotos.length > 0 ? (
@@ -2019,6 +2095,7 @@ function App() {
                                             edits={edits}
                                             photoVersions={photoVersions}
                                             sceneOf={sceneOf}
+                                            gifIndex={gifIndex}
                                         />
                                     ) : (
                                         <div className="carousel-container">
@@ -2105,6 +2182,7 @@ function App() {
                                         : <>Compare Original<kbd aria-hidden="true">c</kbd></>}
                                 </button>
                             )}
+                            {gifFrameButton}
                             {canUploadToGallery && (
                                 <button
                                     onClick={() => openGalleryUpload(currentPhotoName)}
@@ -2159,6 +2237,15 @@ function App() {
                             title="Check the focus of every photo not yet selected and mark the blurry ones for deletion. Nothing is deleted until you review them and press Delete from Disk.">
                             {blurCheck ? `Checking Focus ${blurCheck.checked} / ${blurCheck.total}…` : 'Find Blurry'}
                         </button>
+                        <button
+                            onClick={() => setShowGifModal(true)}
+                            disabled={gifOrder.length < 2}
+                            className="make-gif-button"
+                            title={gifOrder.length < 2
+                                ? 'Press g on two or more photos (or Shift+G on a burst) to pick the frames of an animated GIF'
+                                : `Preview the ${gifOrder.length} picked photos as an animated GIF, set its speed and save it`}>
+                            Make GIF{gifOrder.length > 0 ? ` (${gifOrder.length})` : ''}
+                        </button>
                         {carouselFilter === 'deleted' && deletedPhotos.size > 0 && (
                             <button
                                 onClick={() => setShowDeletePhotosModal(true)}
@@ -2180,6 +2267,11 @@ function App() {
                         Photos shot moments apart, like the frames of a burst, share a bar under
                         the film strip. Select the keeper and <kbd>o</kbd> marks the rest of its
                         scene for deletion, or <kbd>Shift</kbd>+<kbd>D</kbd> marks the whole scene.
+                    </p>
+                    <p>
+                        To make an animated GIF, press <kbd>g</kbd> on each photo to use as a frame
+                        (or <kbd>Shift</kbd>+<kbd>G</kbd> for a whole scene), then Make GIF to preview
+                        it, set the speed and save it. Picking frames doesn&apos;t select them.
                     </p>
                     {exportStatus.selected_count > 0 && (
                         <p className="export-status">
@@ -2304,7 +2396,7 @@ function App() {
 // Thumbnails in the film strip under the viewer.
 const CAROUSEL_SIZE = 7;
 
-function Carousel({ photos, currentIndex, setCurrentIndex, currentDirectory, selectedPhotos, savedPhotos, deletedPhotos, edits = {}, photoVersions = {}, sceneOf = NO_SCENES }) {
+function Carousel({ photos, currentIndex, setCurrentIndex, currentDirectory, selectedPhotos, savedPhotos, deletedPhotos, edits = {}, photoVersions = {}, sceneOf = NO_SCENES, gifIndex = NO_GIF_FRAMES }) {
     const getCarouselPhotos = () => {
         const numPhotos = photos.length;
         if (numPhotos === 0) return [];
@@ -2371,6 +2463,7 @@ function Carousel({ photos, currentIndex, setCurrentIndex, currentDirectory, sel
                                 />
                             )}
                             {isEdited && <span className="thumbnail-edited-badge" title="Edited">✎</span>}
+                            {gifIndex.has(photoName) && <span className="thumbnail-gif-badge" title={`Frame ${gifIndex.get(photoName)} of the GIF`}>GIF {gifIndex.get(photoName)}</span>}
                         </div>
                         {/* Every thumbnail keeps a bar, empty outside a scene, so the strip stays level */}
                         <span className={sceneBar} aria-hidden="true" />
@@ -2381,7 +2474,7 @@ function Carousel({ photos, currentIndex, setCurrentIndex, currentDirectory, sel
     );
 }
 
-function ThumbnailGrid({ photos, currentIndex, setCurrentIndex, currentDirectory, selectedPhotos, savedPhotos, deletedPhotos, edits = {}, photoVersions = {}, sceneOf = NO_SCENES }) {
+function ThumbnailGrid({ photos, currentIndex, setCurrentIndex, currentDirectory, selectedPhotos, savedPhotos, deletedPhotos, edits = {}, photoVersions = {}, sceneOf = NO_SCENES, gifIndex = NO_GIF_FRAMES }) {
     return (
         <div className="thumbnail-grid">
             {photos.map((photoName, index) => {
@@ -2407,6 +2500,7 @@ function ThumbnailGrid({ photos, currentIndex, setCurrentIndex, currentDirectory
                             />
                         )}
                         {isEdited && <span className="thumbnail-edited-badge" title="Edited">✎</span>}
+                        {gifIndex.has(photoName) && <span className="thumbnail-gif-badge" title={`Frame ${gifIndex.get(photoName)} of the GIF`}>GIF {gifIndex.get(photoName)}</span>}
                         {scene && (
                             <span className={`thumbnail-scene-badge scene-tone-${scene.tone}`} aria-hidden="true">
                                 {scene.position}/{scene.members.length}

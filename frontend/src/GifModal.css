@@ -1,0 +1,229 @@
+/* The GIF maker: wider than the other dialogs, to give the preview room. */
+.modal-content.gif-modal {
+    max-width: 760px;
+    padding: 24px;
+}
+
+.gif-modal-title {
+    color: #ebdbb2; /* Gruvbox Light */
+}
+
+.gif-preview {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 220px;
+    max-height: 50vh;
+    background-color: #1d2021; /* Gruvbox Dark0 Hard */
+    border-radius: 6px;
+    overflow: hidden;
+    margin: 0 0 10px 0;
+}
+
+.gif-preview-canvas {
+    display: block;
+    max-width: 100%;
+    max-height: 50vh;
+    object-fit: contain;
+    /* The canvas's width is the GIF's; let its height follow. */
+    height: auto;
+}
+
+.gif-preview-loading {
+    color: #a89984;
+    font-size: 0.95rem;
+    padding: 20px;
+    text-align: center;
+}
+
+.gif-transport {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0 0 18px 0;
+    flex-wrap: wrap;
+}
+
+.gif-transport .modal-button {
+    padding: 6px 12px;
+}
+
+.gif-transport .gif-play {
+    min-width: 80px;
+}
+
+.gif-transport-info {
+    color: #a89984;
+    font-size: 0.85rem;
+    font-variant-numeric: tabular-nums;
+}
+
+.gif-fps-value {
+    color: #ebdbb2;
+}
+
+.gif-fps-detail {
+    color: #7c6f64;
+}
+
+.gif-fps-slider {
+    width: 100%;
+    margin: 0 0 16px 0;
+    accent-color: #d79921; /* Gruvbox Yellow */
+}
+
+.gif-options {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 10px 20px;
+}
+
+.gif-option .modal-input {
+    margin: 0;
+    width: auto;
+    min-width: 110px;
+}
+
+.gif-check {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: #ebdbb2;
+    font-size: 0.9rem;
+    cursor: pointer;
+    padding-bottom: 10px;
+}
+
+.gif-size-hint {
+    margin: 8px 0 16px 0;
+}
+
+.gif-frames {
+    margin: 0 0 16px 0;
+}
+
+.gif-frames-header {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+}
+
+.gif-clear {
+    background: none;
+    border: none;
+    color: #fb4934;
+    cursor: pointer;
+    font-size: 0.85rem;
+    padding: 0;
+}
+
+.gif-clear:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.gif-frames-strip {
+    display: flex;
+    gap: 6px;
+    overflow-x: auto;
+    padding: 4px 0 6px 0;
+}
+
+.gif-frame {
+    position: relative;
+    flex: 0 0 auto;
+    width: 64px;
+    height: 64px;
+    border-radius: 4px;
+    overflow: hidden;
+    background-color: #1d2021;
+}
+
+.gif-frame img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+
+.gif-frame-number {
+    position: absolute;
+    left: 2px;
+    bottom: 2px;
+    padding: 0 4px;
+    border-radius: 3px;
+    background-color: rgba(29, 32, 33, 0.85);
+    color: #ebdbb2;
+    font-size: 0.68rem;
+    font-family: monospace;
+}
+
+.gif-frame-remove {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    width: 18px;
+    height: 18px;
+    line-height: 16px;
+    padding: 0;
+    border-radius: 50%;
+    border: none;
+    background-color: rgba(29, 32, 33, 0.85);
+    color: #ebdbb2;
+    cursor: pointer;
+    font-size: 0.85rem;
+}
+
+.gif-frame-remove:hover:not(:disabled) {
+    background-color: #fb4934;
+    color: #1d2021;
+}
+
+.gif-error {
+    color: #fb4934;
+    font-size: 0.9rem;
+    margin: 0 0 16px 0;
+}
+
+.gif-result {
+    display: flex;
+    gap: 14px;
+    align-items: center;
+    margin: 0 0 18px 0;
+    padding: 10px;
+    border-radius: 6px;
+    background-color: #282828;
+}
+
+.gif-result-image {
+    max-width: 140px;
+    max-height: 140px;
+    border-radius: 4px;
+    flex: 0 0 auto;
+}
+
+.gif-result-info {
+    min-width: 0;
+}
+
+.gif-result-info .modal-hint {
+    margin: 2px 0;
+    overflow-wrap: anywhere;
+}
+
+.gif-result-name {
+    color: #b8bb26; /* Gruvbox Bright Green */
+    font-weight: bold;
+    overflow-wrap: anywhere;
+}
+
+.gif-result-links {
+    display: flex;
+    gap: 14px;
+    margin-top: 6px;
+}
+
+.gif-result-links a {
+    color: #83a598; /* Gruvbox Bright Blue */
+}
