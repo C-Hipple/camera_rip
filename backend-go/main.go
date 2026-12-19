@@ -575,6 +575,7 @@ func main() {
 	http.HandleFunc("/api/delete-photos", corsHandler(deletePhotosHandler))
 	http.HandleFunc("/api/detect-blur", corsHandler(detectBlurHandler))
 	http.HandleFunc("/api/scenes", corsHandler(scenesHandler))
+	http.HandleFunc("/api/make-gif", corsHandler(makeGIFHandler))
 	http.HandleFunc("/api/rename-directory", corsHandler(renameDirectoryHandler))
 	http.HandleFunc("/api/photo-metadata", corsHandler(photoMetadataHandler))
 	http.HandleFunc("/api/edits", corsHandler(editsHandler))

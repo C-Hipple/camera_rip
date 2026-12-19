@@ -1,5 +1,6 @@
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import App from './App';
+import { FPS_STEPS } from './GifModal';
 
 const originalFetch = global.fetch;
 afterEach(() => {
@@ -45,6 +46,15 @@ const mockApi = ({ photos = [], saved = [], gallery = null, albums = [], upload 
         { type: 'start', total },
         { type: 'progress', checked: total, total },
         { type: 'done', checked: total, blurry, failed: [], scores: {}, threshold: 5.5 },
+      ]);
+    }
+    if (path.includes('/api/make-gif')) {
+      const { files } = JSON.parse(options.body);
+      return ndjsonResponse([
+        { type: 'start', total: files.length },
+        { type: 'progress', done: files.length, total: files.length },
+        { type: 'encoding' },
+        { type: 'done', file: `${files[0].replace(/\.JPG$/, '')}_${files.length}f.gif`, path: '/photos/session-1/gifs/x.gif', bytes: 2400000, width: 640, height: 427, frames: files.length },
       ]);
     }
     if (path.includes('/api/scenes')) return jsonResponse({ scenes, max_gap_seconds: 2 });
@@ -335,6 +345,71 @@ test('the scene button says so when the rest of the scene is selected too', asyn
   const button = screen.getByRole('button', { name: 'Mark Others from Scene for Deletion' });
   expect(button).toBeDisabled();
   expect(button).toHaveAttribute('title', expect.stringMatching(/nothing to mark/));
+});
+
+test('g picks GIF frames apart from selection, and Make GIF saves them in film strip order at the chosen speed', async () => {
+  mockApi(burstSession);
+  const { container } = render(<App />);
+  await screen.findByText('1 of 3 in this scene');
+  const makeGif = () => screen.getByRole('button', { name: /^Make GIF/ });
+  expect(makeGif()).toBeDisabled();
+
+  // Picked out of order: photo 4, then photo 2.
+  fireEvent.keyDown(window, { key: 'k' });
+  fireEvent.keyDown(window, { key: 'k' });
+  fireEvent.keyDown(window, { key: 'k' });
+  await screen.findByText('1 of 2 in this scene');
+  fireEvent.keyDown(window, { key: 'g' });
+  fireEvent.keyDown(window, { key: 'j' });
+  fireEvent.keyDown(window, { key: 'j' });
+  await screen.findByText('2 of 3 in this scene');
+  fireEvent.keyDown(window, { key: 'g' });
+
+  // They play in film strip order, and picking them selects nothing.
+  expect(await screen.findByRole('button', { name: /In GIF #1/ })).toBeInTheDocument();
+  expect(makeGif()).toHaveTextContent('Make GIF (2)');
+  expect(makeGif()).not.toBeDisabled();
+  expect(screen.getByRole('button', { name: /^Save 0 Selections$/ })).toBeInTheDocument();
+  expect(Array.from(container.querySelectorAll('.thumbnail-gif-badge')).map(b => b.textContent)).toEqual(['GIF 1', 'GIF 2']);
+  expect(screen.getByRole('option', { name: 'GIF Frames (2)' })).toBeInTheDocument();
+
+  // Shift+G takes the whole burst, and again puts it all back out.
+  fireEvent.keyDown(window, { key: 'G', shiftKey: true });
+  await waitFor(() => expect(makeGif()).toHaveTextContent('Make GIF (4)'));
+  fireEvent.keyDown(window, { key: 'G', shiftKey: true });
+  await waitFor(() => expect(makeGif()).toHaveTextContent('Make GIF (1)'));
+  expect(makeGif()).toBeDisabled();
+  fireEvent.keyDown(window, { key: 'G', shiftKey: true });
+  await waitFor(() => expect(makeGif()).toHaveTextContent('Make GIF (4)'));
+
+  fireEvent.click(makeGif());
+  const dialog = await screen.findByRole('dialog', { name: 'Make a GIF' });
+  // Review shortcuts are off while it is open.
+  fireEvent.keyDown(window, { key: 'g' });
+  expect(makeGif()).toHaveTextContent('Make GIF (4)');
+
+  fireEvent.change(screen.getByLabelText(/Speed/), { target: { value: String(FPS_STEPS.indexOf(4)) } });
+  expect(dialog).toHaveTextContent('4 fps · 250 ms a frame');
+  fireEvent.click(screen.getByLabelText(/Bounce/));
+  fireEvent.change(screen.getByLabelText('Size'), { target: { value: '480' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Create GIF' }));
+
+  expect(await screen.findByText('Saved 100_IMG_0001_4f.gif')).toBeInTheDocument();
+  expect(postedTo('/api/make-gif')).toEqual({
+    directory: 'session-1',
+    files: ['100_IMG_0001.JPG', '100_IMG_0002.JPG', '100_IMG_0003.JPG', '100_IMG_0004.JPG'],
+    delay: 25,
+    size: 480,
+    bounce: true,
+    once: false,
+  });
+  expect(screen.getByRole('link', { name: 'Download' })).toHaveAttribute('href', expect.stringContaining('/photos/session-1/gifs/100_IMG_0001_4f.gif'));
+
+  // A frame can be dropped from the dialog, and Escape closes it.
+  fireEvent.click(screen.getByRole('button', { name: 'Remove 100_IMG_0004.JPG from the GIF' }));
+  await waitFor(() => expect(makeGif()).toHaveTextContent('Make GIF (3)'));
+  fireEvent.keyDown(window, { key: 'Escape' });
+  await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Make a GIF' })).not.toBeInTheDocument());
 });
 
 test('Shift+D marks the whole scene for deletion and unmarks it again', async () => {
