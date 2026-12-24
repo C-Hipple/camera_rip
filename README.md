@@ -11,7 +11,7 @@ A web-based application for importing photos from your camera's SD card, reviewi
 - **Find Blurry Photos**: Scan a session for shots with nothing in focus and mark them for deletion, ready to review before anything is deleted
 - **Scenes**: Photos shot moments apart, like the frames of a burst, are bracketed together under the film strip; select the best one and one keypress marks the rest of the scene for deletion
 - **Non-Destructive Editing**: Crop and adjust white balance, exposure, black level, highlights, shadows and a graduated sky pull, over the whole photo or through masks you draw on part of it (brighten the bird, leave the background as shot); the untouched original is kept in an `unedited/` folder and can be restored or compared side-by-side at any time
-- **Batch Export**: Copy selected JPEGs to an export folder
+- **Batch Export**: Move selected JPEGs to an export folder, leaving symlinks behind so nothing is stored twice
 - **Raw File Export**: Copy corresponding raw files (Canon CR3, Olympus ORF) directly from SD card for selected photos
 - **Export Status Tracking**: Track how many raw files have been exported vs. how many are missing
 - **Upload to a Gallery**: Post a selected photo straight to a photo gallery with a title, hashtags and an album
@@ -133,7 +133,9 @@ The frontend is embedded directly into the Go binary using Go's `embed` package.
    - Navigate to other photos to compare side-by-side
    - Press **`h`** again or **`Esc`** to unpin
 6. Click **Save N Selections** on the session row when done
-7. Selected JPEGs are copied to `~/Pictures/photos/[timestamp]/selected/`
+7. Selected JPEGs are moved to `~/Pictures/photos/[timestamp]/selected/`, with a
+   symlink left in the session folder. The file in `selected/` is the only copy,
+   so deleting it by hand deletes the photo
 
 #### Keep the best of each burst
 
@@ -223,7 +225,8 @@ so the Edit button is disabled for them.
 1. After saving selected photos, the **Export RAW** button becomes enabled
 2. Keep your SD card connected
 3. Click **Export RAW** to copy raw files (CR3 or ORF) from the SD card
-4. Raw files are copied to `~/Pictures/photos/[timestamp]/selected/raw/`
+4. Raw files are copied to `~/Pictures/photos/[timestamp]/selected/raw/`. One
+   already imported into the session is moved there instead, leaving a symlink
 5. The button shows how many raw files are still missing
 6. Export status is displayed below the controls
 
@@ -273,7 +276,7 @@ stdin/stdout:
 | `list_photos` | Photos in a session, whether each is selected/editable, and its current edit |
 | `analyze_photo` | A downscaled view plus tone statistics — percentiles, % clipped / crushed, mean colour, histogram — for the frame and its top, middle and bottom thirds |
 | `preview_edit` | Renders proposed settings from the original and returns the image with before/after statistics. Writes nothing |
-| `apply_edit` | Saves the edit exactly as the web editor would (original kept in `unedited/`, `selected/` copy refreshed) |
+| `apply_edit` | Saves the edit exactly as the web editor would (original kept in `unedited/`, a photo in `selected/` updated) |
 | `revert_edit` | Restores the original |
 
 The settings are the editor's own: `exposure`, `highlights`, `shadows`, `sky`,
@@ -309,9 +312,9 @@ edit an agent saved.
 ```
 ~/Pictures/photos/
 └── 2025-11-01_14-30-45/          # Import session
-    ├── 100_IMG_0001.JPG          # JPEGs prefixed with source folder number (e.g., 100_)
-    ├── 100_IMG_0002.JPG
-    ├── 101_IMG_0001.JPG          # Prevents collisions from multiple SD card folders
+    ├── 100_IMG_0001.JPG          # Selected, so a symlink to selected/100_IMG_0001.JPG
+    ├── 100_IMG_0002.JPG          # JPEGs prefixed with source folder number (e.g., 100_)
+    ├── 101_IMG_0001.JPG          # Prevents collisions from multiple SD card folders (also a symlink)
     ├── .edits.json               # Crop/exposure/black settings behind each edited photo
     ├── unedited/                 # Untouched originals of edited photos
     │   └── 100_IMG_0001.JPG

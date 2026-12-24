@@ -724,8 +724,12 @@ func backedUpOriginals(directory string) map[string]bool {
 }
 
 // writeFileAtomic writes data to path via a temp file in the same directory so
-// a reader can never see a half-written photo.
+// a reader can never see a half-written photo. A symlink is followed, so a photo
+// already moved to selected/ is rewritten there and its link stays a link.
 func writeFileAtomic(path string, data []byte) error {
+	if target, err := filepath.EvalSymlinks(path); err == nil {
+		path = target
+	}
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp")
 	if err != nil {
@@ -759,18 +763,24 @@ func dropThumbnail(directory, filename string) {
 	}
 }
 
-// syncSelectedCopy mirrors bytes into the session's selected/ folder when the
-// photo has already been saved there, so an export never ships a stale render.
-func syncSelectedCopy(directory, filename string, data []byte) {
-	path, err := safePhotoPath(directory, "selected", filename)
+// linkSelectedCopy brings a separate copy in selected/ up to date with a photo
+// just rewritten, so an export never ships a stale render. A photo saved since
+// saving became a move is one file already; an older session's second copy is
+// replaced by the photo itself, leaving a link in its place.
+func linkSelectedCopy(directory, filename string) {
+	photo, err := safePhotoPath(directory, filename)
 	if err != nil {
 		return
 	}
-	if _, err := os.Stat(path); err != nil {
-		return // not saved yet; saving later copies the current file
+	selected, err := safePhotoPath(directory, "selected", filename)
+	if err != nil {
+		return
 	}
-	if err := writeFileAtomic(path, data); err != nil {
-		log.Printf("Failed to update selected copy %s: %v", path, err)
+	if _, err := os.Stat(selected); err != nil {
+		return // not saved yet
+	}
+	if err := moveAndLink(photo, selected); err != nil {
+		log.Printf("Failed to update selected copy %s: %v", selected, err)
 	}
 }
 
@@ -955,7 +965,7 @@ func applyPhotoEdit(directory, photo string, edit photoEdit) (saved photoEdit, r
 		log.Printf("Failed to write edited photo %s: %v", photoPath, err)
 		return photoEdit{}, false, failEdit(http.StatusInternalServerError, "Failed to save the edited photo")
 	}
-	syncSelectedCopy(directory, photo, rendered)
+	linkSelectedCopy(directory, photo)
 	dropThumbnail(directory, photo)
 
 	edit.EditedAt = time.Now().Format(time.RFC3339)
@@ -1086,7 +1096,7 @@ func revertPhoto(directory, photo string) error {
 		log.Printf("Failed to restore original %s: %v", photoPath, err)
 		return failEdit(http.StatusInternalServerError, "Failed to restore the original photo")
 	}
-	syncSelectedCopy(directory, photo, original)
+	linkSelectedCopy(directory, photo)
 	dropThumbnail(directory, photo)
 	removeEditArtifacts(directory, photo)
 	return nil

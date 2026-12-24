@@ -2220,14 +2220,14 @@ function App() {
                             onClick={handleSave}
                             disabled={selectedPhotos.size === 0}
                             className="save-button"
-                            title="Copy the selected photos into this session’s selected folder">
+                            title="Move the selected photos into this session’s selected folder, leaving links in their place">
                             Save {selectedPhotos.size} Selection{selectedPhotos.size === 1 ? '' : 's'}
                         </button>
                         <button
                             onClick={handleExportRaw}
                             disabled={exportStatus.selected_count === 0 || isExportingRaw}
                             className="export-raw-button"
-                            title="Copy the raw file for each selected photo off the card">
+                            title="Put the raw file for each selected photo in selected/raw, from this session if imported, otherwise off the card">
                             {isExportingRaw ? 'Exporting…' : `Export RAW${exportStatus.missing_count > 0 ? ` (${exportStatus.missing_count} missing)` : ''}`}
                         </button>
                         <button
