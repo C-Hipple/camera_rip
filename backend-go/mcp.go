@@ -501,7 +501,7 @@ func mcpTools() []mcpTool {
 			Name:  "apply_edit",
 			Title: "Save an edit",
 			Description: "Apply the given settings to the photo, rendered from the untouched original, and save it in place (the original is kept " +
-				"in the session's unedited/ folder and the selected/ copy is refreshed). Replaces any earlier edit. All-zero settings revert.",
+				"in the session's unedited/ folder and a photo in selected/ is updated). Replaces any earlier edit. All-zero settings revert.",
 			InputSchema: photoTargetSchema(editSettingsSchema()),
 			Annotations: map[string]interface{}{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
 			call:        mcpApplyEdit,

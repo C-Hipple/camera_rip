@@ -738,6 +738,9 @@ func listPhotoFiles(dir string) ([]string, error) {
 	rawFiles := []string{}
 	for _, entry := range entries {
 		if !entry.IsDir() && !strings.HasPrefix(entry.Name(), "._") {
+			if entry.Type()&os.ModeSymlink != 0 && isDanglingLink(filepath.Join(dir, entry.Name())) {
+				continue // its photo was deleted from selected/ by hand
+			}
 			lowerName := strings.ToLower(entry.Name())
 			if strings.HasSuffix(lowerName, ".png") || strings.HasSuffix(lowerName, ".jpg") || strings.HasSuffix(lowerName, ".jpeg") || strings.HasSuffix(lowerName, ".gif") || strings.HasSuffix(lowerName, ".mp4") {
 				photos = append(photos, entry.Name())
@@ -854,37 +857,35 @@ func saveSelectedPhotosHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	saved, failed := 0, 0
 	for _, filename := range data.SelectedFiles {
-		if strings.Contains(filename, "..") || strings.ContainsAny(filename, `/\`) {
+		if !validPhotoName(filename) {
 			log.Printf("Skipping invalid filename: %s", filename)
+			failed++
 			continue
 		}
 		sourcePath := filepath.Join(sourceDir, filename)
 		destinationPath := filepath.Join(destinationDir, filename)
-
-		sourceFile, err := os.Open(sourcePath)
-		if err != nil {
-			log.Printf("Failed to open source file: %v", err)
-			continue
+		if err := moveAndLink(sourcePath, destinationPath); err != nil {
+			// The frontend resends everything saved so far, which can include
+			// a photo since deleted from the session but kept in selected/.
+			if _, statErr := os.Stat(destinationPath); statErr != nil || !os.IsNotExist(err) {
+				log.Printf("Failed to move %s to selected: %v", sourcePath, err)
+				failed++
+				continue
+			}
 		}
-		defer sourceFile.Close()
-
-		destinationFile, err := os.Create(destinationPath)
-		if err != nil {
-			log.Printf("Failed to create destination file: %v", err)
-			continue
-		}
-		defer destinationFile.Close()
-
-		if _, err := io.Copy(destinationFile, sourceFile); err != nil {
-			log.Printf("Failed to copy file: %v", err)
-			continue
-		}
+		saved++
+	}
+	if failed > 0 {
+		writeJSONError(w, http.StatusInternalServerError,
+			fmt.Sprintf("Saved %d photos, but %d could not be moved to '%s'", saved, failed, destinationDir))
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{
-		"message": "Successfully copied " + strconv.Itoa(len(data.SelectedFiles)) + " files to '" + destinationDir + "'",
+		"message": fmt.Sprintf("Saved %d files to '%s'", saved, destinationDir),
 	})
 }
 
@@ -905,7 +906,9 @@ func buildImportedFilesSet() map[string]bool {
 			}
 
 			for _, file := range files {
-				if !file.IsDir() {
+				// A link whose photo is gone is not an import: counting it
+				// would let Delete Imported remove the card's only copy.
+				if !file.IsDir() && !isDanglingLink(filepath.Join(dirPath, file.Name())) {
 					importedFiles[file.Name()] = true
 				}
 			}
@@ -1210,6 +1213,14 @@ func copyFile(src, dst string) error {
 	}
 	defer source.Close()
 
+	// Creating over a symlink would write to whatever it points at, so a link
+	// left behind by a photo since deleted from selected/ goes first.
+	if info, err := os.Lstat(dst); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		if err := os.Remove(dst); err != nil {
+			return err
+		}
+	}
+
 	destination, err := os.Create(dst)
 	if err != nil {
 		return err
@@ -1495,41 +1506,20 @@ func exportRawFilesHandler(w http.ResponseWriter, r *http.Request) {
 		ext := filepath.Ext(jpegFile)
 		baseName := strings.TrimSuffix(jpegFile, ext)
 
-		prefix, originalBaseName := splitPrefixedFilename(baseName)
-
 		// Skip if a raw file (any supported extension) is already at destination
 		if rawAlreadyExported(rawDestDir, baseName) {
 			skippedCount++
 			continue
 		}
 
-		rawSourcePath, rawExt, found := findRawForJPG(usbMountPoint, prefix, originalBaseName)
+		found, err := exportRaw(sourceDir, rawDestDir, baseName, usbMountPoint)
 		if !found {
-			log.Printf("Raw file not found on SD card for %s", originalBaseName)
+			log.Printf("Raw file not found for %s", baseName)
 			notFoundCount++
 			continue
 		}
-
-		rawDestPath := filepath.Join(rawDestDir, baseName+rawExt)
-
-		// Copy the raw file from SD card
-		source, err := os.Open(rawSourcePath)
 		if err != nil {
-			log.Printf("Failed to open source raw file: %v", err)
-			notFoundCount++
-			continue
-		}
-		defer source.Close()
-
-		destination, err := os.Create(rawDestPath)
-		if err != nil {
-			log.Printf("Failed to create destination raw file: %v", err)
-			continue
-		}
-		defer destination.Close()
-
-		if _, err := io.Copy(destination, source); err != nil {
-			log.Printf("Failed to copy raw file: %v", err)
+			log.Printf("Failed to export raw file for %s: %v", baseName, err)
 			continue
 		}
 		copiedCount++
@@ -1590,8 +1580,6 @@ func exportRawSingleFileHandler(w http.ResponseWriter, r *http.Request) {
 	ext := filepath.Ext(data.Filename)
 	baseName := strings.TrimSuffix(data.Filename, ext)
 
-	prefix, originalBaseName := splitPrefixedFilename(baseName)
-
 	// Skip if a raw file (any supported extension) is already at destination
 	if rawAlreadyExported(rawDestDir, baseName) {
 		w.Header().Set("Content-Type", "application/json")
@@ -1602,34 +1590,14 @@ func exportRawSingleFileHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rawSourcePath, rawExt, found := findRawForJPG(usbMountPoint, prefix, originalBaseName)
+	found, err := exportRaw(sourceDir, rawDestDir, baseName, usbMountPoint)
 	if !found {
 		http.Error(w, "Raw file not found on SD card", http.StatusNotFound)
 		return
 	}
-
-	rawDestPath := filepath.Join(rawDestDir, baseName+rawExt)
-
-	// Copy the raw file from SD card
-	source, err := os.Open(rawSourcePath)
 	if err != nil {
-		log.Printf("Failed to open source raw file: %v", err)
-		http.Error(w, "Failed to open source raw file", http.StatusInternalServerError)
-		return
-	}
-	defer source.Close()
-
-	destination, err := os.Create(rawDestPath)
-	if err != nil {
-		log.Printf("Failed to create destination raw file: %v", err)
-		http.Error(w, "Failed to create destination raw file", http.StatusInternalServerError)
-		return
-	}
-	defer destination.Close()
-
-	if _, err := io.Copy(destination, source); err != nil {
-		log.Printf("Failed to copy raw file: %v", err)
-		http.Error(w, "Failed to copy raw file", http.StatusInternalServerError)
+		log.Printf("Failed to export raw file for %s: %v", baseName, err)
+		http.Error(w, "Failed to export raw file", http.StatusInternalServerError)
 		return
 	}
 
