@@ -272,6 +272,9 @@ import and SD card controls step aside while it is open.
 - Copied more photos in? Press **Refresh**
 - **Save** moves the selected photos into a `selected/` folder inside it, leaving
   links behind, and edits keep the original in `unedited/`, just as in a session
+- **Save** and **Export RAW** need a drive that supports symbolic links, so they
+  don't work in a folder on a FAT or exFAT one, such as most USB sticks and
+  memory cards; the message says so and nothing is moved
 - **Delete from Disk** deletes the photos from that folder for good
 - A photo that is a symlink to one elsewhere is replaced by a copy before it is
   edited or saved, so the photo it came from never changes

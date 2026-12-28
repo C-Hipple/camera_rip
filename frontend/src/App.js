@@ -784,10 +784,10 @@ function App() {
             if (response.ok) {
                 const message = `Exported ${data.copied} raw files (${data.skipped} already existed, ${data.not_found} not found)`;
                 toast.update(toastId, { render: message, type: "success", isLoading: false, autoClose: 5000 });
-                fetchExportStatus(); // Update export status after export
             } else {
-                toast.update(toastId, { render: data.error || 'An unknown error occurred.', type: "error", isLoading: false, autoClose: 5000 });
+                toast.update(toastId, { render: data.error || 'An unknown error occurred.', type: "error", isLoading: false, autoClose: 8000 });
             }
+            fetchExportStatus(); // Some may have been exported even if others failed
         } catch (err) {
             toast.update(toastId, { render: "Failed to export raw files.", type: "error", isLoading: false, autoClose: 5000 });
         }

@@ -16,6 +16,14 @@ import (
 // relocateMu keeps two overlapping saves from moving the same file at once.
 var relocateMu sync.Mutex
 
+// errNoLink is what moveAndLink returns when the file could be moved but not
+// linked, which is how a FAT or exFAT drive answers. There is no falling back to
+// a copy: an edit made after saving would leave it behind, out of date.
+var errNoLink = errors.New("the drive may not support symbolic links, which FAT and exFAT ones don't")
+
+// symlink is a variable so tests can stand in for such a drive.
+var symlink = os.Symlink
+
 // moveAndLink moves the file at src to dst and leaves a relative symlink to it
 // behind, replacing whatever dst held. It does nothing when the two are already
 // one file, so repeating it is safe. When src is itself a link, the real file
@@ -55,13 +63,22 @@ func moveAndLink(src, dst string) error {
 	if err := os.Rename(from, to); err != nil {
 		return err
 	}
-	if err := os.Symlink(link, from); err != nil {
+	if err := symlink(link, from); err != nil {
 		if undo := os.Rename(to, from); undo != nil {
 			log.Printf("Could not move %s back to %s: %v", to, from, undo)
 		}
-		return err
+		return fmt.Errorf("%w: %w", errNoLink, err)
 	}
 	return nil
+}
+
+// failureReason is what to add to a message about files that could not be moved:
+// something the user can act on, or nothing if the log is all there is.
+func failureReason(err error) string {
+	if errors.Is(err, errNoLink) {
+		return ": " + errNoLink.Error()
+	}
+	return ""
 }
 
 // isDanglingLink reports whether path is a symlink whose file is gone, which is

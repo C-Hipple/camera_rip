@@ -910,7 +910,7 @@ func saveSelectedPhotosHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	saved, failed := 0, 0
+	saved, failed, reason := 0, 0, ""
 	kept := []string{} // not saved: selected/ has a different file of that name
 	for _, filename := range data.SelectedFiles {
 		if !validPhotoName(filename) || !isPhotoFile(filename) {
@@ -938,6 +938,7 @@ func saveSelectedPhotosHandler(w http.ResponseWriter, r *http.Request) {
 			if _, statErr := os.Stat(destinationPath); statErr != nil || !os.IsNotExist(err) {
 				log.Printf("Failed to move %s to selected: %v", sourcePath, err)
 				failed++
+				reason = failureReason(err)
 				continue
 			}
 		}
@@ -945,7 +946,7 @@ func saveSelectedPhotosHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	if failed > 0 {
 		writeJSONError(w, http.StatusInternalServerError,
-			fmt.Sprintf("Saved %d photos, but %d could not be moved to '%s'", saved, failed, destinationDir))
+			fmt.Sprintf("Saved %d photos, but %d could not be moved to '%s'%s", saved, failed, destinationDir, reason))
 		return
 	}
 
@@ -1581,6 +1582,7 @@ func exportRawFilesHandler(w http.ResponseWriter, r *http.Request) {
 	copiedCount := 0
 	skippedCount := 0
 	notFoundCount := 0
+	failedCount, reason := 0, ""
 
 	for _, jpegFile := range jpegFiles {
 		ext := filepath.Ext(jpegFile)
@@ -1600,9 +1602,16 @@ func exportRawFilesHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			log.Printf("Failed to export raw file for %s: %v", baseName, err)
+			failedCount++
+			reason = failureReason(err)
 			continue
 		}
 		copiedCount++
+	}
+	if failedCount > 0 {
+		writeJSONError(w, http.StatusInternalServerError,
+			fmt.Sprintf("Exported %d raw files, but %d could not be put in '%s'%s", copiedCount, failedCount, rawDestDir, reason))
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1680,7 +1689,7 @@ func exportRawSingleFileHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		log.Printf("Failed to export raw file for %s: %v", baseName, err)
-		http.Error(w, "Failed to export raw file", http.StatusInternalServerError)
+		writeJSONError(w, http.StatusInternalServerError, "Failed to export raw file"+failureReason(err))
 		return
 	}
 

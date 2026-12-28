@@ -674,3 +674,34 @@ func TestFolderEndpointsAreLocalOnly(t *testing.T) {
 		})
 	}
 }
+
+// A FAT or exFAT drive takes the move but not the link it should leave.
+func TestADriveWithoutLinksSaysWhy(t *testing.T) {
+	photo := pngBytes(t, color.Black)
+	id, dir := withTestFolder(t, map[string][]byte{"a.png": photo, "b.jpg": []byte("jpeg"), "b.CR3": []byte("raw")})
+	save(t, id, `"b.jpg"`)
+	symlink = func(string, string) error { return os.ErrPermission }
+	defer func() { symlink = os.Symlink }()
+
+	why := errNoLink.Error()
+	w := postBody(t, saveSelectedPhotosHandler, map[string]interface{}{"directory": id, "selected_files": []string{"a.png"}})
+	if w.Code != 500 || !strings.Contains(w.Body.String(), why) {
+		t.Errorf("save: %d %s, want the reason", w.Code, w.Body)
+	}
+	w = postBody(t, exportRawFilesHandler, map[string]interface{}{"directory": id})
+	if w.Code != 500 || !strings.Contains(w.Body.String(), why) {
+		t.Errorf("export: %d %s, want the reason", w.Code, w.Body)
+	}
+	w = postBody(t, exportRawSingleFileHandler, map[string]interface{}{"directory": id, "filename": "b.jpg"})
+	if w.Code != 500 || !strings.Contains(w.Body.String(), why) {
+		t.Errorf("single export: %d %s, want the reason", w.Code, w.Body)
+	}
+	if !bytes.Equal(readBytes(t, filepath.Join(dir, "a.png")), photo) || string(readBytes(t, filepath.Join(dir, "b.CR3"))) != "raw" {
+		t.Error("a file was not put back where it was")
+	}
+	for _, left := range []string{"selected/a.png", "selected/raw/b.CR3"} {
+		if _, err := os.Stat(filepath.Join(dir, left)); !os.IsNotExist(err) {
+			t.Errorf("%s was left behind", left)
+		}
+	}
+}
