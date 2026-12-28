@@ -279,7 +279,12 @@ func TestAFoldersOwnSelectedFilesAreKept(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	save(t, id, `"a.png"`)
+	saveMessage := func() string {
+		return postBody(t, saveSelectedPhotosHandler, map[string]interface{}{"directory": id, "selected_files": []string{"a.png"}}).Body.String()
+	}
+	if got := saveMessage(); !strings.Contains(got, "Saved 0 files") || !strings.Contains(got, "1 left alone") {
+		t.Errorf("save said %s, want the skipped photo mentioned", got)
+	}
 	if _, _, err := applyPhotoEdit(id, "a.png", photoEdit{Exposure: 1}); err != nil {
 		t.Fatal(err)
 	}
@@ -288,6 +293,14 @@ func TestAFoldersOwnSelectedFilesAreKept(t *testing.T) {
 	}
 	if got := string(readBytes(t, theirs)); got != "retouched by hand" {
 		t.Error("the file already in selected/ was overwritten")
+	}
+
+	// A plain copy of the photo is as good as saved.
+	if err := os.WriteFile(theirs, readBytes(t, filepath.Join(dir, "a.png")), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := saveMessage(); !strings.Contains(got, "Saved 1 files") || strings.Contains(got, "left alone") {
+		t.Errorf("save said %s, want it counted as saved", got)
 	}
 }
 
@@ -364,8 +377,16 @@ func TestAPhotoReplacedSinceItsEditIsKept(t *testing.T) {
 		t.Fatal("the new photo was changed")
 	}
 
+	// Deleting the new photo is no reason to delete the old one's original.
+	original := filepath.Join(dir, uneditedDirName, "a.png")
+	postBody(t, deletePhotosHandler, map[string]interface{}{"directory": id, "files": []string{"a.png"}})
+	readBytes(t, original)
+	if err := os.Symlink(library, photo); err != nil {
+		t.Fatal(err)
+	}
+
 	// Moving the old original away, as the message says, clears the way.
-	if err := os.Rename(filepath.Join(dir, uneditedDirName, "a.png"), filepath.Join(dir, "old.png")); err != nil {
+	if err := os.Rename(original, filepath.Join(dir, "old.png")); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(readEdits(id)); n != 0 {
@@ -377,8 +398,14 @@ func TestAPhotoReplacedSinceItsEditIsKept(t *testing.T) {
 	if !bytes.Equal(readBytes(t, library), replacement) {
 		t.Error("the edit was written through the link into the library")
 	}
-	if !bytes.Equal(readBytes(t, filepath.Join(dir, uneditedDirName, "a.png")), replacement) {
+	if !bytes.Equal(readBytes(t, original), replacement) {
 		t.Error("the new photo was not kept as the original")
+	}
+
+	// Its own original does go with it.
+	postBody(t, deletePhotosHandler, map[string]interface{}{"directory": id, "files": []string{"a.png"}})
+	if _, err := os.Stat(original); !os.IsNotExist(err) {
+		t.Error("deleting an edited photo left its original behind")
 	}
 }
 

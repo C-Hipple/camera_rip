@@ -1096,6 +1096,7 @@ function App() {
         } catch (err) {
             toast.error('Could not read the folder.');
         }
+        fetchExportStatus(); // raw files may have been added beside the photos
         fetchDirectories();
         setIsRefreshing(false);
     };

@@ -1096,6 +1096,8 @@ test('Refresh picks up photos added to the folder, staying on the same photo wit
   photos.splice(0, photos.length, 'apr.jpg', 'feb.jpg', 'mar.jpg');
   mockFolders({ directories: [{ ...CALENDAR, start: true }], photos });
   fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+  // Raw files may have been added too, which is what enables Export RAW
+  await waitFor(() => expect(global.fetch).toHaveBeenCalledWith(expect.stringContaining('/api/export-status?')));
 
   await screen.findByRole('option', { name: /All Images \(3\)/i });
   expect(screen.getAllByText('3 / 3')).not.toHaveLength(0);

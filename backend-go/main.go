@@ -911,7 +911,7 @@ func saveSelectedPhotosHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	saved, failed := 0, 0
+	saved, failed, kept := 0, 0, 0
 	for _, filename := range data.SelectedFiles {
 		if !validPhotoName(filename) || !isPhotoFile(filename) {
 			log.Printf("Skipping invalid filename: %s", filename)
@@ -921,7 +921,11 @@ func saveSelectedPhotosHandler(w http.ResponseWriter, r *http.Request) {
 		sourcePath := filepath.Join(sourceDir, filename)
 		destinationPath := filepath.Join(destinationDir, filename)
 		if keepsOwnSelected(data.Directory, sourcePath, destinationPath) {
-			saved++ // it is in selected/ already, as the UI shows
+			if sameContents(sourcePath, destinationPath) {
+				saved++
+			} else {
+				kept++
+			}
 			continue
 		}
 		err := ownPhoto(data.Directory, sourcePath)
@@ -945,10 +949,12 @@ func saveSelectedPhotosHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	message := fmt.Sprintf("Saved %d files to '%s'", saved, destinationDir)
+	if kept > 0 {
+		message += fmt.Sprintf("; %d left alone, because a different file of that name is there already", kept)
+	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{
-		"message": fmt.Sprintf("Saved %d files to '%s'", saved, destinationDir),
-	})
+	json.NewEncoder(w).Encode(map[string]string{"message": message})
 }
 
 func buildImportedFilesSet() map[string]bool {
@@ -2776,6 +2782,10 @@ func deletePhotosHandler(w http.ResponseWriter, r *http.Request) {
 
 		filePath := filepath.Join(targetDir, filename)
 
+		// What is in unedited/ goes with the photo only if it is its original,
+		// which takes the photo to tell.
+		backupErr := checkFolderBackup(data.Directory, filename, filePath, filepath.Join(targetDir, uneditedDirName, filename))
+
 		if err := os.Remove(filePath); err != nil {
 			if os.IsNotExist(err) {
 				notFoundCount++
@@ -2795,7 +2805,9 @@ func deletePhotosHandler(w http.ResponseWriter, r *http.Request) {
 
 			// A deleted photo leaves nothing to revert to, so its backup in
 			// unedited/ and its edit record go with it.
-			removeEditArtifacts(data.Directory, filename)
+			if backupErr == nil {
+				removeEditArtifacts(data.Directory, filename)
+			}
 		}
 	}
 

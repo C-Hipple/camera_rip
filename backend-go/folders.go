@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -316,6 +317,18 @@ func keepsOwnSelected(directory, photo, selected string) bool {
 	}
 	here, err := os.Stat(photo)
 	return err == nil && !os.SameFile(here, there)
+}
+
+// sameContents reports whether two files hold the same bytes.
+func sameContents(a, b string) bool {
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	if errA != nil || errB != nil || infoA.Size() != infoB.Size() {
+		return false
+	}
+	dataA, errA := os.ReadFile(a)
+	dataB, errB := os.ReadFile(b)
+	return errA == nil && errB == nil && bytes.Equal(dataA, dataB)
 }
 
 // ownsBackup reports whether unedited/photo is a backup the app made. In a
