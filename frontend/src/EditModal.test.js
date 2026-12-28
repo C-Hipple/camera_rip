@@ -336,6 +336,7 @@ describe('the control help tips', () => {
   const TIPS = [
     ['white balance', 'colour'],
     ['the grey point picker', 'pickGrey'],
+    ['flipping', 'flip'],
     ['Temperature', 'temperature'],
     ['Tint', 'tint'],
     ['the tone controls', 'tone'],
@@ -968,6 +969,45 @@ describe('editing with masks', () => {
     const { masks } = onApply.mock.calls[0][0];
     expect(masks).toHaveLength(1);
     expect(masks[0]).toMatchObject({ name: 'Bird', hidden: true, exposure: 0.7 });
+  });
+
+  test('flipping mirrors the crop and the masks, and again puts them back', async () => {
+    const { onApply } = await openLoaded({
+      isEdited: true,
+      initialEdit: {
+        crop: { x: 0.1, y: 0.2, w: 0.5, h: 0.5 },
+        masks: [{ name: 'Bird', shapes: [{ kind: 'ellipse', x: -0.1, y: 0.3, w: 0.4, h: 0.2, feather: 40 }], exposure: 0.7 }],
+      },
+    });
+    const flipButton = screen.getByRole('button', { name: 'Flip horizontally' });
+    const applied = () => {
+      fireEvent.click(screen.getByRole('button', { name: /Apply Edit/i }));
+      return onApply.mock.calls[onApply.mock.calls.length - 1][0];
+    };
+
+    fireEvent.click(flipButton);
+    expect(flipButton).toHaveAttribute('aria-pressed', 'true');
+    let edit = applied();
+    expect(edit.flip).toBe(true);
+    expect(edit.crop.x).toBeCloseTo(0.4, 10);
+    expect(edit.crop).toMatchObject({ y: 0.2, w: 0.5, h: 0.5 });
+    // A shape hanging off the left edge hangs off the right one.
+    expect(edit.masks[0].shapes[0].x).toBeCloseTo(0.7, 10);
+    expect(edit.masks[0].shapes[0]).toMatchObject({ y: 0.3, w: 0.4, h: 0.2, feather: 40 });
+
+    fireEvent.click(flipButton);
+    edit = applied();
+    expect(edit.flip).toBe(false);
+    expect(edit.crop.x).toBeCloseTo(0.1, 10);
+    expect(edit.masks[0].shapes[0].x).toBeCloseTo(-0.1, 10);
+  });
+
+  test('a flipped photo reopens flipped, and Reset turns it back', async () => {
+    const { onApply } = await openLoaded({ isEdited: true, initialEdit: { flip: true } });
+    expect(screen.getByRole('button', { name: 'Flip horizontally' })).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(screen.getByRole('button', { name: /Reset adjustments/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Apply Edit/i }));
+    expect(onApply.mock.calls[0][0].flip).toBe(false);
   });
 
   test('Reset clears the masks along with everything else', async () => {

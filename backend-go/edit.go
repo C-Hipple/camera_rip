@@ -1,6 +1,6 @@
 package main
 
-// Non-destructive photo editing: crop, white balance, exposure, black level,
+// Non-destructive photo editing: flip, crop, white balance, exposure, black level,
 // highlight recovery, shadow lift and a graduated sky pull, over the whole
 // photo and, through masks (masks.go), over a part of it.
 //
@@ -112,7 +112,11 @@ type cropRect struct {
 }
 
 // photoEdit is the full set of adjustments applied to one photo.
+//
+// Flip mirrors the photo left to right before anything else, so Crop and Masks
+// are placed on the photo as it looks once flipped.
 type photoEdit struct {
+	Flip        bool       `json:"flip,omitempty"`
 	Crop        *cropRect  `json:"crop,omitempty"`
 	Temperature float64    `json:"temperature"`     // -100 cools the photo, +100 warms it
 	Tint        float64    `json:"tint"`            // -100 towards green, +100 towards magenta
@@ -132,7 +136,7 @@ type photoEdit struct {
 // isIdentity reports whether the edit would leave the photo unchanged, in
 // which case applying it is treated as a revert instead of a re-encode.
 func (e photoEdit) isIdentity() bool {
-	if e.Exposure != 0 || e.Black != 0 || e.Highlights != 0 ||
+	if e.Flip || e.Exposure != 0 || e.Black != 0 || e.Highlights != 0 ||
 		e.Temperature != 0 || e.Tint != 0 ||
 		e.shadowLift() != 0 || e.skyPullStops() != 0 {
 		return false
@@ -496,6 +500,12 @@ func applyOrientation(src image.Image, orientation int) image.Image {
 	return out
 }
 
+// flipHorizontal mirrors an upright photo left to right, which is exactly what
+// EXIF orientation 2 asks for.
+func flipHorizontal(src image.Image) image.Image {
+	return applyOrientation(src, 2)
+}
+
 // cropImage returns the sub-image described by c, clamped to at least one pixel.
 func cropImage(img image.Image, c cropRect) image.Image {
 	b := img.Bounds()
@@ -634,6 +644,9 @@ func renderEdit(src []byte, edit photoEdit) ([]byte, error) {
 	}
 
 	img = applyOrientation(img, exifOrientation(src))
+	if edit.Flip {
+		img = flipHorizontal(img)
+	}
 
 	// The tone pass runs before the crop so the sky gradient lands on the photo
 	// where the editor previewed it, over the whole frame. Cropping first would
@@ -1032,6 +1045,7 @@ func editPhotoHandler(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Directory   string     `json:"directory"`
 		Photo       string     `json:"photo"`
+		Flip        bool       `json:"flip"`
 		Crop        *cropRect  `json:"crop"`
 		Temperature float64    `json:"temperature"`
 		Tint        float64    `json:"tint"`
@@ -1053,6 +1067,7 @@ func editPhotoHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	edit, reverted, err := applyPhotoEdit(req.Directory, req.Photo, photoEdit{
+		Flip:        req.Flip,
 		Crop:        req.Crop,
 		Temperature: req.Temperature,
 		Tint:        req.Tint,

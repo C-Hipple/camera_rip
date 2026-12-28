@@ -10,7 +10,7 @@ A web-based application for importing photos from your camera's SD card, reviewi
 - **Pin & Compare**: Pin one photo to compare side-by-side with others
 - **Find Blurry Photos**: Scan a session for shots with nothing in focus and mark them for deletion, ready to review before anything is deleted
 - **Scenes**: Photos shot moments apart, like the frames of a burst, are bracketed together under the film strip; select the best one and one keypress marks the rest of the scene for deletion
-- **Non-Destructive Editing**: Crop and adjust white balance, exposure, black level, highlights, shadows and a graduated sky pull, over the whole photo or through masks you draw on part of it (brighten the bird, leave the background as shot); the untouched original is kept in an `unedited/` folder and can be restored or compared side-by-side at any time
+- **Non-Destructive Editing**: Flip, crop and adjust white balance, exposure, black level, highlights, shadows and a graduated sky pull, over the whole photo or through masks you draw on part of it (brighten the bird, leave the background as shot); the untouched original is kept in an `unedited/` folder and can be restored or compared side-by-side at any time
 - **Open Any Folder**: Point the same review, selection and editing tools at a folder anywhere on your computer, with no import involved
 - **Batch Export**: Move selected JPEGs to an export folder, leaving symlinks behind so nothing is stored twice
 - **Raw File Export**: Copy corresponding raw files (Canon CR3, Olympus ORF) directly from SD card for selected photos
@@ -185,7 +185,9 @@ is never marked.
    session to one shape only needs ticking once
 4. Drag the **Exposure** (±2 EV) and **Black level** (±100) sliders — the preview
    applies the same maths the saved file will, so what you see is what you get
-5. Click **Apply Edit**
+5. Click **Flip horizontally** to mirror the photo, so a bird facing left faces
+   right. The crop and any masks flip with it; click again to flip back
+6. Click **Apply Edit**
 
 #### Masks: adjusting part of the photo
 
@@ -314,7 +316,7 @@ stdin/stdout:
 | `revert_edit` | Restores the original |
 
 The settings are the editor's own: `exposure`, `highlights`, `shadows`, `sky`,
-`horizon`, `black`, `temperature`, `tint`, `crop` and `masks` (shapes, feather,
+`horizon`, `black`, `temperature`, `tint`, `flip`, `crop` and `masks` (shapes, feather,
 invert, tone range and their own sliders). The server hands the agent
 a short recipe for a clipped sky (highlights first, then the sky pull, then a
 shadow lift for the subject) and one for lifting the bird with a mask, and

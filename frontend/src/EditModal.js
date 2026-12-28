@@ -89,6 +89,10 @@ const clamp01 = (v) => clamp(v, 0, 1);
 
 const FULL_CROP = { x: 0, y: 0, w: 1, h: 1 };
 
+// mirrorBox is where a box on the photo, a crop or a mask's shape, lands once
+// the photo is flipped left to right. Flipping twice puts it back.
+export const mirrorBox = (box) => ({ ...box, x: 1 - box.x - box.w });
+
 const isFullCrop = (crop) => !crop || (crop.x <= 0 && crop.y <= 0 && crop.w >= 1 && crop.h >= 1);
 
 // smoothstep lives with the masks, which build on it too.
@@ -415,6 +419,13 @@ export const EDIT_HELP = {
             the same correction by hand.
         </>
     ),
+    flip: (
+        <>
+            Mirrors the photo left to right, so a bird facing left faces right. The crop and
+            any masks flip with it and stay on what they were drawn around. Press it again to
+            flip back. Watch for writing in the frame: it comes out backwards.
+        </>
+    ),
     pickGrey: (
         <>
             The one-click fix for a colour cast. Press it, then click anything in the photo
@@ -579,6 +590,9 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
     const [shadows, setShadows] = useState(0);
     const [sky, setSky] = useState(0);
     const [horizon, setHorizon] = useState(DEFAULT_HORIZON_PERCENT);
+    // Mirrored left to right. The crop and masks live on the photo as shown,
+    // so they are mirrored along with it whenever this changes.
+    const [flip, setFlip] = useState(false);
     const [crop, setCrop] = useState(null);
     const [image, setImage] = useState(null);
     const [loadFailed, setLoadFailed] = useState(false);
@@ -661,6 +675,7 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
         setShadows(initialEdit?.shadows || 0);
         setSky(initialEdit?.sky || 0);
         setHorizon(initialEdit?.horizon || DEFAULT_HORIZON_PERCENT);
+        setFlip(Boolean(initialEdit?.flip));
         setCrop(initialEdit?.crop || null);
         setMasks((initialEdit?.masks || []).map(withMaskId));
         setActiveMaskId(null);
@@ -846,13 +861,23 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
         // a small crop is previewed as sharply as the whole frame is.
         const nw = image.naturalWidth || 1;
         const nh = image.naturalHeight || 1;
-        const drawRegion = (target) => target.drawImage(
-            image, regionX * nw, regionY * nh, regionW * nw, regionH * nh, 0, 0, width, height);
+        // The region is placed on the photo as shown, so a flipped photo is read
+        // from the mirrored side of the file and drawn right to left.
+        const sourceX = flip ? clamp01(1 - regionX - regionW) : regionX;
+        const drawRegion = (target) => {
+            target.save();
+            if (flip) {
+                target.translate(width, 0);
+                target.scale(-1, 1);
+            }
+            target.drawImage(image, sourceX * nw, regionY * nh, regionW * nw, regionH * nh, 0, 0, width, height);
+            target.restore();
+        };
 
         try {
             const cached = sourceFrameRef.current;
             let frame;
-            const regionKey = `${regionX},${regionY},${regionW},${regionH}`;
+            const regionKey = `${flip},${regionX},${regionY},${regionW},${regionH}`;
             if (cached && cached.image === image && cached.regionKey === regionKey &&
                 cached.frame.width === width && cached.frame.height === height) {
                 frame = cached.frame;
@@ -892,7 +917,7 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
             sourceFrameRef.current = null;
             drawRegion(ctx);
         }
-    }, [image, backingWidth, backingHeight, regionX, regionY, regionW, regionH,
+    }, [image, flip, backingWidth, backingHeight, regionX, regionY, regionW, regionH,
         temperature, tint, exposure, black, highlights, shadows, sky, horizon, masks, overlayMask]);
 
     // sampleGrey reads a small patch of the untouched photo around a point and
@@ -1244,6 +1269,20 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
         if (next) setCrop(current => fitCropToAspect(current || FULL_CROP, next));
     };
 
+    // Flipping carries the crop, the masks and the zoomed-in spot across, so
+    // everything stays on the part of the photo it was on.
+    const toggleFlip = () => {
+        setFlip(current => !current);
+        setCrop(current => {
+            if (!current) return current;
+            const mirrored = mirrorBox(current);
+            // Rounding must not leave the crop a hair outside the frame.
+            return { ...mirrored, x: clamp(mirrored.x, 0, 1 - mirrored.w) };
+        });
+        setMasks(current => current.map(m => ({ ...m, shapes: m.shapes.map(mirrorBox) })));
+        setPan(current => ({ x: -current.x, y: current.y }));
+    };
+
     // Picking a mask picks its newest shape too, so Feather reads the value
     // of a shape that exists rather than the one the next shape would get.
     const selectLayer = (id) => {
@@ -1286,7 +1325,7 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
     const apply = () => {
         if (isBusy) return;
         onApply({
-            crop: cropped ? box : null, temperature, tint, exposure, black, highlights, shadows, sky, horizon,
+            flip, crop: cropped ? box : null, temperature, tint, exposure, black, highlights, shadows, sky, horizon,
             masks: masks.map(maskForSave),
         });
     };
@@ -1720,6 +1759,18 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
                                         </select>
                                         {viewToggle}
                                     </div>
+                                    <div className="edit-group-heading">
+                                        <button
+                                            type="button"
+                                            className={`modal-button modal-button-cancel edit-picker-button ${flip ? 'armed' : ''}`}
+                                            onClick={toggleFlip}
+                                            disabled={isBusy || !image}
+                                            aria-pressed={flip}
+                                        >
+                                            Flip horizontally
+                                        </button>
+                                        <HelpTip label="flipping" align="right">{EDIT_HELP.flip}</HelpTip>
+                                    </div>
                                 </div>
                                 <p className="modal-hint edit-hint">
                                     Drag on the photo to draw a crop, drag inside it to move, or drag a corner
@@ -1801,6 +1852,7 @@ function EditModal({ isOpen, onClose, onApply, onRevert, photoName, directory, i
                         type="button"
                         className="modal-button modal-button-cancel edit-reset-button"
                         onClick={() => {
+                            setFlip(false);
                             setCrop(clearedCrop());
                             setTemperature(0);
                             setTint(0);
