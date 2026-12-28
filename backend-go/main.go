@@ -861,12 +861,11 @@ func getSelectedPhotosHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	selectedDir, err := safePhotoPath(directory, "selected")
-	if err != nil {
+	if _, err := safePhotoPath(directory); err != nil {
 		http.Error(w, "Invalid directory", http.StatusBadRequest)
 		return
 	}
-	photos, err := listPhotoFiles(selectedDir)
+	photos, err := savedPhotos(directory)
 	if err != nil {
 		// If the directory doesn't exist, it just means no photos have been selected yet.
 		// Return an empty list.
@@ -911,7 +910,8 @@ func saveSelectedPhotosHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	saved, failed, kept := 0, 0, 0
+	saved, failed := 0, 0
+	kept := []string{} // not saved: selected/ has a different file of that name
 	for _, filename := range data.SelectedFiles {
 		if !validPhotoName(filename) || !isPhotoFile(filename) {
 			log.Printf("Skipping invalid filename: %s", filename)
@@ -924,7 +924,7 @@ func saveSelectedPhotosHandler(w http.ResponseWriter, r *http.Request) {
 			if sameContents(sourcePath, destinationPath) {
 				saved++
 			} else {
-				kept++
+				kept = append(kept, filename)
 			}
 			continue
 		}
@@ -950,11 +950,11 @@ func saveSelectedPhotosHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	message := fmt.Sprintf("Saved %d files to '%s'", saved, destinationDir)
-	if kept > 0 {
-		message += fmt.Sprintf("; %d left alone, because a different file of that name is there already", kept)
+	if len(kept) > 0 {
+		message += fmt.Sprintf("; %d left alone, because a different file of that name is there already", len(kept))
 	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"message": message})
+	json.NewEncoder(w).Encode(map[string]interface{}{"message": message, "kept": kept})
 }
 
 func buildImportedFilesSet() map[string]bool {

@@ -616,7 +616,7 @@ func mcpListPhotos(args json.RawMessage) (mcpToolResult, error) {
 		return mcpToolResult{}, fmt.Errorf("failed to list photos: %v", err)
 	}
 	selected := map[string]bool{}
-	if names, err := listPhotoFiles(filepath.Join(dir, "selected")); err == nil {
+	if names, err := savedPhotos(req.Session); err == nil {
 		for _, n := range names {
 			selected[n] = true
 		}

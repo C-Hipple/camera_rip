@@ -278,6 +278,9 @@ import and SD card controls step aside while it is open.
 - If the folder already has its own `unedited/` file for a photo, or another
   program has changed a photo since you edited it here, editing it is refused
   rather than overwriting anything; the message says which file to move
+- A file the folder already has in `selected/` is never overwritten either. It
+  counts as saved only while it is identical to the photo; if an edit makes them
+  differ, the photo stops showing as saved and a message says so
 - **Export RAW** moves the raw files sitting beside the selected photos; it does
   not look on the SD card
 

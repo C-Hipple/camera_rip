@@ -760,10 +760,12 @@ function App() {
                 if (data.error) {
                     toast.update(toastId, { render: data.error, type: "error", isLoading: false, autoClose: 5000 });
                 } else {
-                    toast.update(toastId, { render: data.message, type: "success", isLoading: false, autoClose: 5000 });
-                    // Move selected to saved and clear selected
-                    setSavedPhotos(new Set(allFilesToSave));
-                    setSelectedPhotos(new Set());
+                    // Not saved: an opened folder's selected/ has a file of its own by that name
+                    const kept = new Set(data.kept || []);
+                    toast.update(toastId, { render: data.message, type: kept.size > 0 ? "warning" : "success", isLoading: false, autoClose: kept.size > 0 ? 8000 : 5000 });
+                    // Move selected to saved, leaving only those selected
+                    setSavedPhotos(new Set(allFilesToSave.filter(name => !kept.has(name))));
+                    setSelectedPhotos(kept);
                     fetchExportStatus(); // Update export status after save
                     fetchDirectories(); // Selector counts moved with the save
                 }
@@ -1213,6 +1215,28 @@ function App() {
         setIsUploadingToGallery(false);
     };
 
+    // An edit never reaches a file an opened folder came with in selected/, so
+    // the photo may no longer be the one saved there, or be it again once
+    // restored. Ask, and say so if the copy was left behind.
+    const recheckSaved = async (filename) => {
+        if (!isFolder) return;
+        const directory = currentDirectory;
+        try {
+            const response = await fetch(`${API_URL}/api/selected-photos?directory=${encodeURIComponent(directory)}`);
+            const saved = new Set(await response.json());
+            const review = reviewStateRef.current;
+            if (!response.ok || review.directory !== directory) return;
+            setSavedPhotos(saved);
+            setSelectedPhotos(prev => new Set(Array.from(prev).filter(name => !saved.has(name))));
+            setDeletedPhotos(prev => new Set(Array.from(prev).filter(name => !saved.has(name))));
+            if (review.saved.has(filename) && !saved.has(filename)) {
+                toast.warning(`The copy of ${filename} in selected/ was there before, so it was left as it is, without this change.`, { autoClose: 8000 });
+            }
+        } catch (err) {
+            console.error('Failed to recheck saved photos:', err);
+        }
+    };
+
     // Apply the editor's flip, crop, tone, sky-balance and mask adjustments to the photo. The
     // backend renders from the pristine original every time, so re-editing
     // never compounds: whatever the sliders say is what the photo becomes.
@@ -1244,6 +1268,7 @@ function App() {
                     return next;
                 });
                 bumpPhotoVersion(filename);
+                recheckSaved(filename);
                 if (reverted) setCompareOriginal(false);
                 toast.update(toastId, {
                     render: reverted ? `Restored ${filename}` : `Edited ${filename}`,
@@ -1279,6 +1304,7 @@ function App() {
                     return next;
                 });
                 bumpPhotoVersion(filename);
+                recheckSaved(filename);
                 setCompareOriginal(false);
                 toast.update(toastId, { render: `Restored ${filename}`, type: "success", isLoading: false, autoClose: 4000 });
                 setEditPhoto(null);

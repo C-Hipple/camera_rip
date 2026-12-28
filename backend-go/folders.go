@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -319,16 +320,59 @@ func keepsOwnSelected(directory, photo, selected string) bool {
 	return err == nil && !os.SameFile(here, there)
 }
 
-// sameContents reports whether two files hold the same bytes.
+// sameContents reports whether two files hold the same bytes. It reads them a
+// piece at a time, since either may be a long video.
 func sameContents(a, b string) bool {
-	infoA, errA := os.Stat(a)
-	infoB, errB := os.Stat(b)
+	fileA, err := os.Open(a)
+	if err != nil {
+		return false
+	}
+	defer fileA.Close()
+	fileB, err := os.Open(b)
+	if err != nil {
+		return false
+	}
+	defer fileB.Close()
+	infoA, errA := fileA.Stat()
+	infoB, errB := fileB.Stat()
 	if errA != nil || errB != nil || infoA.Size() != infoB.Size() {
 		return false
 	}
-	dataA, errA := os.ReadFile(a)
-	dataB, errB := os.ReadFile(b)
-	return errA == nil && errB == nil && bytes.Equal(dataA, dataB)
+	bufA, bufB := make([]byte, 64<<10), make([]byte, 64<<10)
+	for {
+		n, errA := io.ReadFull(fileA, bufA)
+		m, errB := io.ReadFull(fileB, bufB)
+		if !bytes.Equal(bufA[:n], bufB[:m]) {
+			return false
+		}
+		if errA != nil || errB != nil {
+			ended := func(err error) bool { return err == io.EOF || err == io.ErrUnexpectedEOF }
+			return ended(errA) && ended(errB)
+		}
+	}
+}
+
+// savedPhotos lists the photos that are in selected/. A file an opened folder
+// came with there counts only while it is the same as the photo of its name:
+// saving and editing leave it alone, so it may be another picture, or the photo
+// without its edits, and calling that saved would let it be used by mistake.
+func savedPhotos(directory string) ([]string, error) {
+	dir, err := safePhotoPath(directory)
+	if err != nil {
+		return nil, err
+	}
+	names, err := listPhotoFiles(filepath.Join(dir, "selected"))
+	if err != nil {
+		return nil, err
+	}
+	saved := []string{}
+	for _, name := range names {
+		photo, selected := filepath.Join(dir, name), filepath.Join(dir, "selected", name)
+		if !keepsOwnSelected(directory, photo, selected) || sameContents(photo, selected) {
+			saved = append(saved, name)
+		}
+	}
+	return saved, nil
 }
 
 // ownsBackup reports whether unedited/photo is a backup the app made. In a

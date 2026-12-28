@@ -1006,8 +1006,8 @@ const HIKE = { name: '2025-11-02 Hike', photo_count: 40, selected_count: 0 };
 const CALENDAR = { name: '.folder-0123456789ab', photo_count: 2, selected_count: 0, folder: true, label: 'calendar', path: '/home/me/calendar' };
 
 // mockApi plus the endpoints that open and close folders.
-const mockFolders = ({ directories, photos = ['jan.jpg', 'feb.jpg'] }) => {
-  mockApi({ photos, directories });
+const mockFolders = ({ directories, photos = ['jan.jpg', 'feb.jpg'], saved = [] }) => {
+  mockApi({ photos, saved, directories });
   const baseFetch = global.fetch;
   const reply = (data, ok = true) => Promise.resolve({ ok, json: () => Promise.resolve(data) });
   global.fetch = jest.fn((url, options) => {
@@ -1101,5 +1101,30 @@ test('Refresh picks up photos added to the folder, staying on the same photo wit
 
   await screen.findByRole('option', { name: /All Images \(3\)/i });
   expect(screen.getAllByText('3 / 3')).not.toHaveLength(0);
+  expect(screen.getByRole('button', { name: 'Save 1 Selection' })).toBeInTheDocument();
+});
+
+test("a folder's own file in selected/ is not taken for the photo once an edit or a save skips it", async () => {
+  const photos = ['jan.jpg', 'feb.jpg'];
+  mockFolders({ directories: [{ ...CALENDAR, start: true }], photos, saved: ['jan.jpg'] });
+  render(<App />);
+  await screen.findByRole('option', { name: /Selected Only \(1\)/i });
+  fireEvent.keyDown(window, { key: 'e' });
+  const apply = await screen.findByRole('button', { name: /Apply Edit/i });
+  fireEvent.click(screen.getByRole('button', { name: /Flip horizontally/i }));
+  // The backend no longer lists it: the copy there lacks the edit
+  mockFolders({ directories: [{ ...CALENDAR, start: true }], photos, saved: [] });
+  fireEvent.click(apply);
+  expect(await screen.findByText(/The copy of jan\.jpg in selected\/ was there before/)).toBeInTheDocument();
+  await screen.findByRole('option', { name: /Selected Only \(0\)/i });
+
+  // Saving skips it as well, so it stays selected rather than turning saved
+  const baseFetch = global.fetch;
+  global.fetch = jest.fn((url, options) => String(url).includes('/api/save')
+    ? Promise.resolve({ ok: true, json: () => Promise.resolve({ message: 'Saved 0 files; 1 left alone', kept: ['jan.jpg'] }) })
+    : baseFetch(url, options));
+  fireEvent.keyDown(window, { key: 's' });
+  fireEvent.click(await screen.findByRole('button', { name: 'Save 1 Selection' }));
+  expect(await screen.findByText('Saved 0 files; 1 left alone')).toBeInTheDocument();
   expect(screen.getByRole('button', { name: 'Save 1 Selection' })).toBeInTheDocument();
 });

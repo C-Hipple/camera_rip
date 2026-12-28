@@ -270,7 +270,7 @@ func TestLinkedPhotosAreCopiedBeforeTheyChange(t *testing.T) {
 
 // A folder can arrive with a selected/ that has nothing to do with the app.
 func TestAFoldersOwnSelectedFilesAreKept(t *testing.T) {
-	id, dir := withTestFolder(t, map[string][]byte{"a.png": pngBytes(t, color.Black)})
+	id, dir := withTestFolder(t, map[string][]byte{"a.png": pngBytes(t, color.Gray{Y: 100})})
 	theirs := filepath.Join(dir, "selected", "a.png")
 	if err := os.Mkdir(filepath.Dir(theirs), 0755); err != nil {
 		t.Fatal(err)
@@ -284,6 +284,14 @@ func TestAFoldersOwnSelectedFilesAreKept(t *testing.T) {
 	}
 	if got := saveMessage(); !strings.Contains(got, "Saved 0 files") || !strings.Contains(got, "1 left alone") {
 		t.Errorf("save said %s, want the skipped photo mentioned", got)
+	}
+	listed := func() string {
+		w := httptest.NewRecorder()
+		getSelectedPhotosHandler(w, httptest.NewRequest("GET", "/?directory="+id, nil))
+		return strings.TrimSpace(w.Body.String())
+	}
+	if got := listed(); got != "[]" {
+		t.Errorf("saved photos = %s, though selected/ has a different picture", got)
 	}
 	if _, _, err := applyPhotoEdit(id, "a.png", photoEdit{Exposure: 1}); err != nil {
 		t.Fatal(err)
@@ -301,6 +309,23 @@ func TestAFoldersOwnSelectedFilesAreKept(t *testing.T) {
 	}
 	if got := saveMessage(); !strings.Contains(got, "Saved 1 files") || strings.Contains(got, "left alone") {
 		t.Errorf("save said %s, want it counted as saved", got)
+	}
+	if got := listed(); got != `["a.png"]` {
+		t.Errorf("saved photos = %s, want the identical copy listed", got)
+	}
+
+	// Until an edit the copy does not get, and again once that is undone.
+	if _, _, err := applyPhotoEdit(id, "a.png", photoEdit{Exposure: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if got := listed(); got != "[]" {
+		t.Errorf("saved photos = %s, though the copy lacks the edit", got)
+	}
+	if err := revertPhoto(id, "a.png"); err != nil {
+		t.Fatal(err)
+	}
+	if got := listed(); got != `["a.png"]` {
+		t.Errorf("saved photos = %s after reverting, want the copy listed again", got)
 	}
 }
 
