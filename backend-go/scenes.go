@@ -169,7 +169,7 @@ func sessionScenes(ctx context.Context, dir string) ([][]string, error) {
 // A photo that is in none of them shares its moment with no other.
 func scenesHandler(w http.ResponseWriter, r *http.Request) {
 	directory := r.URL.Query().Get("directory")
-	if !validDirName(directory) {
+	if !validSession(directory) {
 		http.Error(w, "Invalid directory", http.StatusBadRequest)
 		return
 	}

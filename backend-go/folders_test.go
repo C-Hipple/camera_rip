@@ -1,0 +1,417 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// withTestFolder starts an empty photo library and opens a folder outside it
+// holding the given files, returning the folder's id and path.
+func withTestFolder(t *testing.T, files map[string][]byte) (id, dir string) {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldBase, oldThumbs := photoBaseDir, thumbnailCacheDir
+	photoBaseDir = filepath.Join(root, "photos")
+	thumbnailCacheDir = filepath.Join(photoBaseDir, ".thumbnails")
+	t.Cleanup(func() { photoBaseDir, thumbnailCacheDir = oldBase, oldThumbs })
+	dir = filepath.Join(root, "calendar")
+	for _, d := range []string{thumbnailCacheDir, dir} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, data := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id, err = openFolder(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id, dir
+}
+
+func pngBytes(t *testing.T, c color.Color) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	for i := 0; i < 64; i++ {
+		img.Set(i%8, i/8, c)
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func postBody(t *testing.T, h http.HandlerFunc, body interface{}) *httptest.ResponseRecorder {
+	t.Helper()
+	data, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	h(w, httptest.NewRequest("POST", "/", bytes.NewReader(data)))
+	return w
+}
+
+func readBytes(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestOpenFolderIsListedAfterTheSessions(t *testing.T) {
+	id, dir := withTestFolder(t, map[string][]byte{"a.jpg": nil, "b.JPG": nil, "notes.txt": nil, ".trashed-c.jpg": nil})
+	writeTestFile(t, filepath.Join(photoBaseDir, "2026-01-01 Hike"), "100_IMG_0001.JPG")
+
+	if again, err := openFolder(dir + "/"); err != nil || again != id {
+		t.Errorf("opening the folder twice = %q, %v, want %q", again, err, id)
+	}
+	var got []sessionDirectory
+	if err := json.Unmarshal(getDirectories(t).Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	want := []sessionDirectory{
+		{Name: "2026-01-01 Hike", PhotoCount: 1},
+		{Name: id, PhotoCount: 2, Folder: true, Label: "calendar", Path: dir},
+	}
+	if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("directories = %+v, want %+v", got, want)
+	}
+
+	// A folder on an unplugged drive stays listed, so its marks survive.
+	if err := os.Rename(dir, dir+"-away"); err != nil {
+		t.Fatal(err)
+	}
+	if dirs := folderDirectories(); len(dirs) != 1 || !dirs[0].Missing {
+		t.Errorf("a folder that is gone is listed as %+v, want it missing", dirs)
+	}
+}
+
+func TestFoldersWithOneNameAreToldApart(t *testing.T) {
+	_, dir := withTestFolder(t, nil)
+	other := filepath.Join(filepath.Dir(dir), "2027", "calendar")
+	if err := os.MkdirAll(other, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openFolder(other); err != nil {
+		t.Fatal(err)
+	}
+	dirs := folderDirectories()
+	if len(dirs) != 2 || dirs[0].Label == dirs[1].Label {
+		t.Errorf("labels are not distinct: %+v", dirs)
+	}
+}
+
+func TestOpenFolderPaths(t *testing.T) {
+	_, dir := withTestFolder(t, map[string][]byte{"a.jpg": nil})
+	session := filepath.Join(photoBaseDir, "2026-01-01 Hike")
+	writeTestFile(t, session, "100_IMG_0001.JPG")
+
+	// A session is already on the list under its own name.
+	if name, err := openFolder(session); err != nil || name != "2026-01-01 Hike" {
+		t.Errorf("opening a session = %q, %v, want its name", name, err)
+	}
+	for _, path := range []string{"", "calendar", photoBaseDir, thumbnailCacheDir, filepath.Join(dir, "a.jpg"), filepath.Join(dir, "nope")} {
+		if name, err := openFolder(path); err == nil {
+			t.Errorf("openFolder(%q) = %q, want an error", path, name)
+		}
+	}
+	if n := len(readFolders()); n != 1 {
+		t.Errorf("%d folders on record, want 1", n)
+	}
+}
+
+func TestFolderPathsStayOnThePhotos(t *testing.T) {
+	id, dir := withTestFolder(t, map[string][]byte{"a.jpg": []byte("photo"), "secret.txt": []byte("secret"), ".hidden.jpg": nil})
+	writeTestFile(t, filepath.Join(dir, "private"), "b.jpg")
+
+	for _, elem := range [][]string{{id}, {id, "a.jpg"}, {id, "selected"}, {id, "selected", "a.jpg"}, {id, "unedited", "a.jpg"}, {id, "gifs", "a.gif"}, {id, editsFileName}} {
+		got, err := safePhotoPath(elem...)
+		if want := filepath.Join(append([]string{dir}, elem[1:]...)...); err != nil || got != want {
+			t.Errorf("safePhotoPath(%v) = %q, %v, want %q", elem, got, err, want)
+		}
+	}
+	for _, elem := range [][]string{{id, "private", "b.jpg"}, {id + "/private/b.jpg"}, {id, ".hidden.jpg"}, {id, "../../x"}, {".folder-000000000000"}, {id, "selected", "raw", "a.CR3"}} {
+		if got, err := safePhotoPath(elem...); err == nil && !strings.HasPrefix(got, photoBaseDir) {
+			t.Errorf("safePhotoPath(%v) = %q, want an error", elem, got)
+		}
+	}
+
+	get := func(path string) int {
+		w := httptest.NewRecorder()
+		servePhotoHandler(w, httptest.NewRequest("GET", path, nil))
+		return w.Code
+	}
+	if code := get("/photos/" + id + "/a.jpg"); code != http.StatusOK {
+		t.Errorf("serving a photo returned %d", code)
+	}
+	for _, path := range []string{"/secret.txt", "/private/b.jpg", "/.hidden.jpg"} {
+		if code := get("/photos/" + id + path); code == http.StatusOK {
+			t.Errorf("%s was served", path)
+		}
+	}
+
+	// Nor can the delete endpoint take anything but photos.
+	postBody(t, deletePhotosHandler, map[string]interface{}{"directory": id, "files": []string{"secret.txt", ".hidden.jpg"}})
+	readBytes(t, filepath.Join(dir, "secret.txt"))
+	readBytes(t, filepath.Join(dir, ".hidden.jpg"))
+}
+
+func TestReviewAndEditInAFolder(t *testing.T) {
+	original := pngBytes(t, color.RGBA{60, 60, 60, 255})
+	id, dir := withTestFolder(t, map[string][]byte{"jan.png": original, "feb.png": original})
+
+	if _, _, err := applyPhotoEdit(id, "jan.png", photoEdit{Exposure: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(readBytes(t, filepath.Join(dir, "jan.png")), original) {
+		t.Error("the edit did not reach the photo")
+	}
+	if !bytes.Equal(readBytes(t, filepath.Join(dir, uneditedDirName, "jan.png")), original) {
+		t.Error("the original was not kept")
+	}
+
+	save(t, id, `"jan.png"`)
+	if countPhotoFiles(filepath.Join(dir, "selected")) != 1 {
+		t.Error("the photo was not saved to the folder's selected/")
+	}
+	if err := generateThumbnail(id, "feb.png"); err != nil {
+		t.Errorf("thumbnail: %v", err)
+	}
+	w := httptest.NewRecorder()
+	scenesHandler(w, httptest.NewRequest("GET", "/api/scenes?directory="+id, nil))
+	if w.Code != http.StatusOK {
+		t.Errorf("scenes returned %d: %s", w.Code, w.Body)
+	}
+	if err := checkSession(id); err != nil {
+		t.Errorf("the MCP tools refuse the folder: %v", err)
+	}
+	if err := revertPhoto(id, "jan.png"); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(readBytes(t, filepath.Join(dir, "jan.png")), original) {
+		t.Error("revert did not restore the original")
+	}
+}
+
+// A folder of picks may be links into the library. Working on them must leave
+// the library's photos alone.
+func TestLinkedPhotosAreCopiedBeforeTheyChange(t *testing.T) {
+	original := pngBytes(t, color.RGBA{60, 60, 60, 255})
+	id, dir := withTestFolder(t, nil)
+	session := filepath.Join(photoBaseDir, "2026-01-01 Hike")
+	if err := os.MkdirAll(session, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"edit.png", "save.png"} {
+		if err := os.WriteFile(filepath.Join(session, name), original, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(session, name), filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, _, err := applyPhotoEdit(id, "edit.png", photoEdit{Exposure: 1}); err != nil {
+		t.Fatal(err)
+	}
+	save(t, id, `"save.png"`)
+	save(t, id, `"save.png"`) // the frontend resends what is saved already
+
+	for _, name := range []string{"edit.png", "save.png"} {
+		path := filepath.Join(session, name)
+		if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
+			t.Errorf("%s was moved out of its session", name)
+		}
+		if !bytes.Equal(readBytes(t, path), original) {
+			t.Errorf("%s was changed in its session", name)
+		}
+	}
+	if bytes.Equal(readBytes(t, filepath.Join(dir, "edit.png")), original) {
+		t.Error("the folder's copy was not edited")
+	}
+	if info, err := os.Lstat(filepath.Join(dir, "selected", "save.png")); err != nil || !info.Mode().IsRegular() {
+		t.Error("selected/ does not hold the photo itself")
+	}
+}
+
+// A folder can arrive with a selected/ that has nothing to do with the app.
+func TestAFoldersOwnSelectedFilesAreKept(t *testing.T) {
+	id, dir := withTestFolder(t, map[string][]byte{"a.png": pngBytes(t, color.Black)})
+	theirs := filepath.Join(dir, "selected", "a.png")
+	if err := os.Mkdir(filepath.Dir(theirs), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(theirs, []byte("retouched by hand"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	save(t, id, `"a.png"`)
+	if _, _, err := applyPhotoEdit(id, "a.png", photoEdit{Exposure: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := revertPhoto(id, "a.png"); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(readBytes(t, theirs)); got != "retouched by hand" {
+		t.Error("the file already in selected/ was overwritten")
+	}
+}
+
+func TestFoldersStayOutOfImporting(t *testing.T) {
+	id, dir := withTestFolder(t, map[string][]byte{"100_IMG_0001.JPG": []byte("x"), "100_IMG_0001.CR3": []byte("raw"), "100_IMG_0002.JPG": nil})
+
+	if len(buildImportedFilesSet()) != 0 {
+		t.Error("a folder's photos count as imported, so the card's copies could be deleted")
+	}
+	w := postBody(t, renameDirectoryHandler, map[string]string{"directory": id, "new_name": "x"})
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("rename returned %d, want 400", w.Code)
+	}
+
+	// Raw files come from beside the photo, with no card needed.
+	save(t, id, `"100_IMG_0001.JPG","100_IMG_0002.JPG"`)
+	status := func() (got struct {
+		Missing int `json:"missing_count"`
+	}) {
+		w := httptest.NewRecorder()
+		exportStatusHandler(w, httptest.NewRequest("GET", "/?directory="+id, nil))
+		json.Unmarshal(w.Body.Bytes(), &got)
+		return got
+	}
+	if got := status(); got.Missing != 1 {
+		t.Errorf("%d raws missing, want the 1 beside its photo", got.Missing)
+	}
+	if w := postBody(t, exportRawFilesHandler, map[string]string{"directory": id}); w.Code != http.StatusOK {
+		t.Fatalf("export returned %d: %s", w.Code, w.Body)
+	}
+	assertMoved(t, filepath.Join(dir, "100_IMG_0001.CR3"), filepath.Join(dir, "selected", "raw", "100_IMG_0001.CR3"), "raw")
+	if got := status(); got.Missing != 0 {
+		t.Errorf("%d raws missing after the export, want 0", got.Missing)
+	}
+
+	// Emptying the folder keeps it: it is the user's, not a session.
+	postBody(t, deletePhotosHandler, map[string]interface{}{"directory": id, "files": []string{"100_IMG_0001.JPG", "100_IMG_0002.JPG"}})
+	os.RemoveAll(filepath.Join(dir, "selected"))
+	if removeSessionIfEmpty(id) {
+		t.Error("an emptied folder was removed")
+	}
+}
+
+func TestThumbnailFollowsAPhotoRewrittenElsewhere(t *testing.T) {
+	id, dir := withTestFolder(t, map[string][]byte{"a.png": pngBytes(t, color.Black)})
+	if err := generateThumbnail(id, "a.png"); err != nil {
+		t.Fatal(err)
+	}
+	thumb := filepath.Join(thumbnailCacheDir, id, "a.png")
+	before := readBytes(t, thumb)
+	photo := filepath.Join(dir, "a.png")
+	if err := os.WriteFile(photo, pngBytes(t, color.White), 0644); err != nil {
+		t.Fatal(err)
+	}
+	later := time.Now().Add(time.Minute)
+	if err := os.Chtimes(photo, later, later); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	serveThumbnailHandler(w, httptest.NewRequest("GET", "/thumbnail/"+id+"/a.png", nil))
+	if w.Code != http.StatusOK || bytes.Equal(w.Body.Bytes(), before) {
+		t.Errorf("the old thumbnail was served (%d)", w.Code)
+	}
+}
+
+func TestCloseFolderLeavesItsPhotos(t *testing.T) {
+	id, dir := withTestFolder(t, map[string][]byte{"a.png": pngBytes(t, color.Black)})
+	if err := generateThumbnail(id, "a.png"); err != nil {
+		t.Fatal(err)
+	}
+	if w := postBody(t, closeFolderHandler, map[string]string{"directory": id}); w.Code != http.StatusOK {
+		t.Fatalf("close returned %d: %s", w.Code, w.Body)
+	}
+	readBytes(t, filepath.Join(dir, "a.png"))
+	if _, err := os.Stat(filepath.Join(thumbnailCacheDir, id)); !os.IsNotExist(err) {
+		t.Error("the thumbnails were left behind")
+	}
+	if _, err := safePhotoPath(id, "a.png"); err == nil {
+		t.Error("a closed folder can still be read")
+	}
+	for _, name := range []string{"2026-01-01 Hike", "", ".folder-../../x"} {
+		if w := postBody(t, closeFolderHandler, map[string]string{"directory": name}); w.Code != http.StatusBadRequest {
+			t.Errorf("closing %q returned %d, want 400", name, w.Code)
+		}
+	}
+}
+
+func TestBrowseFolders(t *testing.T) {
+	_, dir := withTestFolder(t, map[string][]byte{"a.jpg": nil})
+	for _, name := range []string{"march", "April", ".cache"} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := httptest.NewRecorder()
+	browseFoldersHandler(w, httptest.NewRequest("GET", "/?path="+url.QueryEscape(dir), nil))
+	var got struct {
+		Path, Parent string
+		Folders      []struct{ Name, Path string }
+		PhotoCount   int `json:"photo_count"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Path != dir || got.Parent != filepath.Dir(dir) || got.PhotoCount != 1 ||
+		len(got.Folders) != 2 || got.Folders[0].Name != "April" || got.Folders[1].Path != filepath.Join(dir, "march") {
+		t.Errorf("listing = %+v", got)
+	}
+}
+
+func TestFolderEndpointsAreLocalOnly(t *testing.T) {
+	tests := []struct {
+		name, remote, host, origin string
+		want                       int
+	}{
+		{"this machine", "127.0.0.1:5000", "localhost:5001", "", http.StatusOK},
+		{"the dev server's page", "127.0.0.1:5000", "localhost:5001", "http://localhost:3000", http.StatusOK},
+		{"IPv6", "[::1]:5000", "[::1]:5001", "", http.StatusOK},
+		{"the LAN", "192.168.1.20:5000", "192.168.1.10:5001", "", http.StatusForbidden},
+		{"another site's page", "127.0.0.1:5000", "localhost:5001", "https://evil.example", http.StatusForbidden},
+		{"DNS rebinding", "127.0.0.1:5000", "evil.example:5001", "", http.StatusForbidden},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := httptest.NewRequest("GET", "/api/browse-folders", nil)
+			r.RemoteAddr, r.Host = tt.remote, tt.host
+			if tt.origin != "" {
+				r.Header.Set("Origin", tt.origin)
+			}
+			w := httptest.NewRecorder()
+			localOnly(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })(w, r)
+			if w.Code != tt.want {
+				t.Errorf("got %d, want %d", w.Code, tt.want)
+			}
+			if got := w.Header().Get("Access-Control-Allow-Origin"); tt.want == http.StatusOK && got != tt.origin {
+				t.Errorf("allowed origin %q, want %q", got, tt.origin)
+			}
+		})
+	}
+}

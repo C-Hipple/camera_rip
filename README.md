@@ -11,6 +11,7 @@ A web-based application for importing photos from your camera's SD card, reviewi
 - **Find Blurry Photos**: Scan a session for shots with nothing in focus and mark them for deletion, ready to review before anything is deleted
 - **Scenes**: Photos shot moments apart, like the frames of a burst, are bracketed together under the film strip; select the best one and one keypress marks the rest of the scene for deletion
 - **Non-Destructive Editing**: Crop and adjust white balance, exposure, black level, highlights, shadows and a graduated sky pull, over the whole photo or through masks you draw on part of it (brighten the bird, leave the background as shot); the untouched original is kept in an `unedited/` folder and can be restored or compared side-by-side at any time
+- **Open Any Folder**: Point the same review, selection and editing tools at a folder anywhere on your computer, with no import involved
 - **Batch Export**: Move selected JPEGs to an export folder, leaving symlinks behind so nothing is stored twice
 - **Raw File Export**: Copy corresponding raw files (Canon CR3, Olympus ORF) directly from SD card for selected photos
 - **Export Status Tracking**: Track how many raw files have been exported vs. how many are missing
@@ -249,7 +250,37 @@ each time the modal opens so an album created in the gallery mid-session is not
 invisible here. A gallery with no albums — or one that cannot be reached — simply
 leaves the dropdown out; the upload works the same without one.
 
-### 6. Let an Agent Edit (MCP)
+### 6. Work in Any Folder
+
+Collecting shots for a calendar, or have photos that never came off a card? Click
+**Open Folder…** in the sidebar, click through to the folder (or type its path)
+and press **Open This Folder**. Or start the app on it:
+
+```bash
+./backend-go/camera-rip -folder ~/Pictures/calendar
+```
+
+Everything above works on the folder where it is: select, save, edit, find blurry,
+make GIFs, upload. Nothing is imported or copied into `~/Pictures/photos`, and the
+import and SD card controls step aside while it is open.
+
+- The folder stays in the directory dropdown, under **Folders**, until you press
+  **Close Folder**, which changes nothing on disk. Reloading the page comes back
+  to it
+- Copied more photos in? Press **Refresh**
+- **Save** moves the selected photos into a `selected/` folder inside it, leaving
+  links behind, and edits keep the original in `unedited/`, just as in a session
+- **Delete from Disk** deletes the photos from that folder for good
+- A photo that is a symlink to one elsewhere is replaced by a copy before it is
+  edited or saved, so the photo it came from never changes
+- **Export RAW** moves the raw files sitting beside the selected photos; it does
+  not look on the SD card
+
+Folders can only be opened in a browser on the computer Camera Rip runs on, at
+`http://localhost:5001`, though an open one can be reviewed from any device that
+can reach the app. Use `-folder` to open one on a remote machine.
+
+### 7. Let an Agent Edit (MCP)
 
 The server speaks the [Model Context Protocol](https://modelcontextprotocol.io)
 at `http://localhost:5001/mcp`, so a local agent can drive the editor. With the

@@ -779,6 +779,9 @@ func linkSelectedCopy(directory, filename string) {
 	if _, err := os.Stat(selected); err != nil {
 		return // not saved yet
 	}
+	if keepsOwnSelected(directory, photo, selected) {
+		return
+	}
 	if err := moveAndLink(photo, selected); err != nil {
 		log.Printf("Failed to update selected copy %s: %v", selected, err)
 	}
@@ -941,6 +944,10 @@ func applyPhotoEdit(directory, photo string, edit photoEdit) (saved photoEdit, r
 	if _, err := os.Stat(originalPath); os.IsNotExist(err) {
 		if _, err := os.Stat(photoPath); err != nil {
 			return photoEdit{}, false, failEdit(http.StatusNotFound, "Photo not found")
+		}
+		if err := ownPhoto(directory, photoPath); err != nil {
+			log.Printf("Failed to copy linked photo %s: %v", photoPath, err)
+			return photoEdit{}, false, failEdit(http.StatusInternalServerError, "Failed to copy the photo into the folder")
 		}
 		if err := os.MkdirAll(filepath.Dir(originalPath), 0755); err != nil {
 			return photoEdit{}, false, failEdit(http.StatusInternalServerError, "Failed to create backup directory")

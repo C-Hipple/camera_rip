@@ -273,7 +273,11 @@ func allowedMCPOrigin(origin string) bool {
 	if err != nil {
 		return false
 	}
-	switch u.Hostname() {
+	return isLocalHostname(u.Hostname())
+}
+
+func isLocalHostname(name string) bool {
+	switch name {
 	case "localhost", "127.0.0.1", "::1":
 		return true
 	}
@@ -458,7 +462,7 @@ func mcpTools() []mcpTool {
 		{
 			Name:        "list_sessions",
 			Title:       "List photo sessions",
-			Description: "List photo sessions (import folders), newest first, with how many photos each holds and how many were selected.",
+			Description: "List photo sessions (import folders), newest first, with how many photos each holds and how many were selected. Folders the user opened from elsewhere on the machine follow, with folder: true, their label and path; pass their name as the session like any other.",
 			InputSchema: map[string]interface{}{"type": "object", "properties": map[string]interface{}{}},
 			Annotations: readOnly,
 			call:        mcpListSessions,
@@ -547,7 +551,7 @@ func decodeArgs(args json.RawMessage, v interface{}) error {
 }
 
 func checkSession(session string) error {
-	if !validDirName(session) {
+	if !validSession(session) {
 		return fmt.Errorf("invalid session name %q", session)
 	}
 	dir, err := safePhotoPath(session)
@@ -578,7 +582,7 @@ func mcpListSessions(args json.RawMessage) (mcpToolResult, error) {
 		})
 	}
 	sort.Slice(dirs, func(i, j int) bool { return dirs[i].Name > dirs[j].Name })
-	return textResult(dirs)
+	return textResult(append(dirs, folderDirectories()...))
 }
 
 type mcpPhotoEntry struct {

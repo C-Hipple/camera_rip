@@ -1000,3 +1000,98 @@ test('deleting every photo in a session moves on once the backend removes its fo
   await waitFor(() => expect(global.fetch.mock.calls.some(([url]) => String(url).includes('/api/photos?directory=session-2'))).toBe(true));
   expect(screen.queryByRole('option', { name: /session-1/ })).not.toBeInTheDocument();
 });
+
+const HIKE = { name: '2025-11-02 Hike', photo_count: 40, selected_count: 0 };
+const CALENDAR = { name: '.folder-0123456789ab', photo_count: 2, selected_count: 0, folder: true, label: 'calendar', path: '/home/me/calendar' };
+
+// mockApi plus the endpoints that open and close folders.
+const mockFolders = ({ directories, photos = ['jan.jpg', 'feb.jpg'] }) => {
+  mockApi({ photos, directories });
+  const baseFetch = global.fetch;
+  const reply = (data, ok = true) => Promise.resolve({ ok, json: () => Promise.resolve(data) });
+  global.fetch = jest.fn((url, options) => {
+    const path = String(url);
+    if (path.includes('/api/browse-folders')) {
+      const at = new URL(path).searchParams.get('path');
+      return reply(at === '/home/me/calendar'
+        ? { path: '/home/me/calendar', parent: '/home/me', folders: [], photo_count: 2 }
+        : { path: '/home/me', parent: '/home', folders: [{ name: 'calendar', path: '/home/me/calendar' }], photo_count: 0 });
+    }
+    if (path.includes('/api/open-folder')) {
+      return JSON.parse(options.body).path === '/home/me/calendar'
+        ? reply({ directory: CALENDAR.name, directories: [HIKE, CALENDAR] })
+        : reply({ error: 'there is no folder at /nope' }, false);
+    }
+    if (path.includes('/api/close-folder')) return reply({ directory: '', directories: [HIKE] });
+    return baseFetch(url, options);
+  });
+};
+
+test('Open Folder browses to a folder and reviews it with the import controls out of the way', async () => {
+  mockFolders({ directories: [HIKE] });
+  render(<App />);
+  expect(await screen.findByRole('button', { name: 'Import' })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Open Folder…' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'calendar' }));
+  expect(await screen.findByText('2 photos in this folder')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Open This Folder' }));
+
+  const option = await screen.findByRole('option', { name: 'calendar (0 / 2)' });
+  expect(option.selected).toBe(true);
+  expect(screen.queryByRole('dialog', { name: 'Open Folder' })).not.toBeInTheDocument();
+  expect(postedTo('/api/open-folder')).toEqual({ path: '/home/me/calendar' });
+  expect(global.fetch).toHaveBeenCalledWith(expect.stringContaining('/api/photos?directory=.folder-0123456789ab'));
+  // Nothing about the card or a session's folder is on offer...
+  for (const name of ['Import', 'Rename Folder', 'Delete Already Imported from SD Card']) {
+    expect(screen.queryByRole('button', { name })).not.toBeInTheDocument();
+  }
+  // ...but reviewing works as ever, and posts under the folder's id
+  await screen.findByRole('option', { name: /All Images \(2\)/i });
+  fireEvent.keyDown(window, { key: 's' });
+  fireEvent.click(await screen.findByRole('button', { name: 'Save 1 Selection' }));
+  await waitFor(() => expect(postedTo('/api/save')).toEqual({ directory: CALENDAR.name, selected_files: ['jan.jpg'] }));
+});
+
+test('a folder that cannot be opened says why and keeps the form open', async () => {
+  mockFolders({ directories: [HIKE] });
+  render(<App />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Open Folder…' }));
+  await screen.findByRole('button', { name: 'calendar' });
+  const field = screen.getByLabelText('Folder path');
+  fireEvent.change(field, { target: { value: '/nope' } });
+  fireEvent.keyDown(field, { key: 'Enter' });
+  expect(await screen.findByRole('alert')).toHaveTextContent('there is no folder at /nope');
+  expect(field).toHaveValue('/nope');
+});
+
+test('a reload comes back to the folder being worked in, and closing it returns to the sessions', async () => {
+  localStorage.setItem('camera-rip.last-folder', CALENDAR.name);
+  mockFolders({ directories: [HIKE, CALENDAR] });
+  render(<App />);
+  expect((await screen.findByRole('option', { name: 'calendar (0 / 2)' })).selected).toBe(true);
+  expect(screen.getByText('/home/me/calendar')).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Close Folder' }));
+  expect(await screen.findByRole('button', { name: 'Import' })).toBeInTheDocument();
+  expect(postedTo('/api/close-folder')).toEqual({ directory: CALENDAR.name });
+  expect(screen.queryByRole('option', { name: /calendar/ })).not.toBeInTheDocument();
+  await waitFor(() => expect(localStorage.getItem('camera-rip.last-folder')).toBeNull());
+});
+
+test('Refresh picks up photos added to the folder, staying on the same photo with its mark', async () => {
+  const photos = ['feb.jpg', 'mar.jpg'];
+  mockFolders({ directories: [{ ...CALENDAR, start: true }], photos });
+  render(<App />);
+  await screen.findByRole('option', { name: /All Images \(2\)/i });
+  fireEvent.click(screen.getByRole('button', { name: /^Next$/i }));
+  fireEvent.keyDown(window, { key: 's' });
+  await screen.findByRole('button', { name: 'Save 1 Selection' });
+
+  photos.splice(0, photos.length, 'apr.jpg', 'feb.jpg', 'mar.jpg');
+  mockFolders({ directories: [{ ...CALENDAR, start: true }], photos });
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+
+  await screen.findByRole('option', { name: /All Images \(3\)/i });
+  expect(screen.getAllByText('3 / 3')).not.toHaveLength(0);
+  expect(screen.getByRole('button', { name: 'Save 1 Selection' })).toBeInTheDocument();
+});

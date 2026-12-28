@@ -77,13 +77,19 @@ func isDanglingLink(path string) bool {
 
 // exportRaw puts the raw file for a photo in rawDestDir. One already imported
 // into the session is moved and linked; otherwise it is copied off the card.
-// found is false when neither has it.
-func exportRaw(sessionDir, rawDestDir, baseName, usbMountPoint string) (found bool, err error) {
+// found is false when neither has it, or when there is no card to look on.
+func exportRaw(directory, sessionDir, rawDestDir, baseName, usbMountPoint string) (found bool, err error) {
 	for _, b := range supportedBrands {
 		imported := filepath.Join(sessionDir, baseName+b.rawExt)
 		if _, err := os.Stat(imported); err == nil {
+			if err := ownPhoto(directory, imported); err != nil {
+				return true, err
+			}
 			return true, moveAndLink(imported, filepath.Join(rawDestDir, baseName+b.rawExt))
 		}
+	}
+	if usbMountPoint == "" {
+		return false, nil
 	}
 	prefix, originalBaseName := splitPrefixedFilename(baseName)
 	cardPath, rawExt, ok := findRawForJPG(usbMountPoint, prefix, originalBaseName)

@@ -1,0 +1,56 @@
+.open-folder-title {
+    color: #83a598; /* Gruvbox Blue: nothing here is destructive */
+}
+
+.open-folder-hint {
+    margin-bottom: 15px;
+}
+
+.open-folder-error {
+    color: #fb4934; /* Gruvbox Red */
+    font-size: 0.85rem;
+    margin: 0 0 12px 0;
+    overflow-wrap: anywhere;
+}
+
+.open-folder-list {
+    list-style: none;
+    margin: 0 0 10px 0;
+    padding: 4px;
+    height: 220px;
+    overflow-y: auto;
+    background-color: #282828; /* Gruvbox Dark */
+    border: 1px solid #504945; /* Gruvbox Dark2 */
+    border-radius: 5px;
+}
+
+.open-folder-list button {
+    display: block;
+    width: 100%;
+    padding: 6px 10px;
+    border: none;
+    border-radius: 3px;
+    background: none;
+    color: #ebdbb2; /* Gruvbox Light */
+    font: inherit;
+    font-size: 0.95rem;
+    text-align: left;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+}
+
+.open-folder-list button:hover,
+.open-folder-list button:focus-visible {
+    background-color: #504945;
+    outline: none;
+}
+
+.open-folder-none {
+    padding: 6px 10px;
+    color: #a89984; /* Gruvbox Gray */
+    font-size: 0.85rem;
+}
+
+.open-folder-count {
+    margin-bottom: 15px;
+}
