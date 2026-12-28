@@ -5,6 +5,7 @@ import './App.css';
 import PhotoViewer from './PhotoViewer';
 import ConfirmModal from './ConfirmModal';
 import RenameModal from './RenameModal';
+import DirectorySelector from './DirectorySelector';
 import GalleryUploadModal from './GalleryUploadModal';
 import { captureVideoFrame, findViewerVideo } from './videoFrame';
 import EditModal from './EditModal';
@@ -107,11 +108,6 @@ const prunePendingSelections = (directories) => {
         stale.forEach(key => localStorage.removeItem(key));
     } catch (e) { /* best-effort */ }
 };
-
-// Sessions read "2025-12-11 Holiday Party (12 / 200)" in the selector: how many
-// of the folder's photos made it into its selected/ folder, so an old import's
-// yield is visible without opening it.
-const formatDirectoryLabel = (dir) => `${dir.name} (${dir.selected_count} / ${dir.photo_count})`;
 
 // Photos in no scene look themselves up in this rather than a fresh Map.
 const NO_SCENES = new Map();
@@ -1833,15 +1829,11 @@ function App() {
 
                 <div className="sidebar-controls">
                     {directories.length > 0 && (
-                        <select
+                        <DirectorySelector
+                            directories={directories}
                             value={currentDirectory}
-                            onChange={e => switchDirectory(e.target.value)}
-                            className="directory-selector"
-                        >
-                            {directories.map(dir => (
-                                <option key={dir.name} value={dir.name}>{formatDirectoryLabel(dir)}</option>
-                            ))}
-                        </select>
+                            onChange={switchDirectory}
+                        />
                     )}
                     {currentDirectory && (
                         <button

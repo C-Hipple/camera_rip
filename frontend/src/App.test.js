@@ -510,7 +510,10 @@ test('directory selector labels each session with selected / total counts', asyn
     ],
   });
   render(<App />);
-  expect(await screen.findByRole('option', { name: '2025-12-11 Holiday Party (12 / 200)' })).toBeInTheDocument();
+  const selector = await screen.findByRole('combobox', { name: 'Imported folder' });
+  expect(selector).toHaveValue('2025-12-11 Holiday Party (12 / 200)');
+  fireEvent.focus(selector);
+  expect(screen.getByRole('option', { name: '2025-12-11 Holiday Party (12 / 200)' })).toBeInTheDocument();
   expect(screen.getByRole('option', { name: '2025-11-02 Hike (0 / 40)' })).toBeInTheDocument();
   // The first session is the one opened, and its photos were requested by name.
   expect(global.fetch).toHaveBeenCalledWith(expect.stringContaining('/api/photos?directory=2025-12-11%20Holiday%20Party'));
@@ -999,5 +1002,8 @@ test('deleting every photo in a session moves on once the backend removes its fo
   fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
 
   await waitFor(() => expect(global.fetch.mock.calls.some(([url]) => String(url).includes('/api/photos?directory=session-2'))).toBe(true));
+  const selector = screen.getByRole('combobox', { name: 'Imported folder' });
+  expect(selector).toHaveValue('session-2 (0 / 3)');
+  fireEvent.focus(selector);
   expect(screen.queryByRole('option', { name: /session-1/ })).not.toBeInTheDocument();
 });
