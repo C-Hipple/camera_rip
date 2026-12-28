@@ -103,8 +103,11 @@ Brightening the bird and not the background (or the reverse) is a mask:
   the pixels it covers at least half, so you can check the bird moved and the
   rest did not. Later masks blend over earlier ones where they overlap.
 
+"flip": true mirrors the photo left to right. It happens first, so crop and
+masks are placed on the photo as it looks once flipped.
+
 Every setting is absolute (not relative to the current edit) and omitted ones
-default to 0, i.e. no change. preview_edit with include_image=false is cheap.`
+default to 0 (or false), i.e. no change. preview_edit with include_image=false is cheap.`
 
 // mcpRequest is one JSON-RPC 2.0 message. A message without an id is a
 // notification and gets no reply.
@@ -350,9 +353,13 @@ func editSettingsSchema() map[string]interface{} {
 		"black":       num(-100, 100, "Black point. Positive crushes shadows / adds contrast, negative lifts them."),
 		"temperature": num(-100, 100, "White balance. Negative cools (bluer), positive warms."),
 		"tint":        num(-100, 100, "White balance. Negative towards green, positive towards magenta."),
+		"flip": map[string]interface{}{
+			"type":        "boolean",
+			"description": "Mirror the photo left to right, e.g. to turn a bird facing left to face right. Applied first: crop and masks are then placed on the flipped photo, so mirror their x (to 1 - x - w) when flipping an existing edit.",
+		},
 		"crop": map[string]interface{}{
 			"type":        "object",
-			"description": "Optional crop in fractions (0-1) of the upright photo. Omit for no crop.",
+			"description": "Optional crop in fractions (0-1) of the upright photo, after any flip. Omit for no crop.",
 			"properties": map[string]interface{}{
 				"x": map[string]interface{}{"type": "number"},
 				"y": map[string]interface{}{"type": "number"},
@@ -660,7 +667,8 @@ func loadUpright(data []byte, maxSide int) (image.Image, error) {
 	return img, nil
 }
 
-// renderPreview runs the edit pipeline over an already-shrunk upright frame.
+// renderPreview runs the edit pipeline over an already-shrunk upright frame,
+// which the caller has flipped already if the edit asks for it.
 // Every adjustment is per pixel or relative to frame height, so tone-then-crop
 // on the small frame matches the full-size render.
 func renderPreview(upright image.Image, edit photoEdit) image.Image {
@@ -945,6 +953,7 @@ func mcpAnalyzePhoto(args json.RawMessage) (mcpToolResult, error) {
 
 type editArgs struct {
 	photoArgs
+	Flip        bool       `json:"flip"`
 	Crop        *cropRect  `json:"crop"`
 	Temperature float64    `json:"temperature"`
 	Tint        float64    `json:"tint"`
@@ -959,6 +968,7 @@ type editArgs struct {
 
 func (a editArgs) edit() photoEdit {
 	return photoEdit{
+		Flip:        a.Flip,
 		Crop:        a.Crop,
 		Temperature: a.Temperature,
 		Tint:        a.Tint,
@@ -997,9 +1007,12 @@ func mcpPreviewEdit(args json.RawMessage) (mcpToolResult, error) {
 	if err != nil {
 		return mcpToolResult{}, err
 	}
+	if edit.Flip {
+		upright = flipHorizontal(upright)
+	}
 	rendered := renderPreview(upright, edit)
 
-	// "before" is the original with only the crop applied, so both sets of
+	// "before" is the original with only the flip and crop applied, so both sets of
 	// numbers describe the same pixels.
 	before := upright
 	region := cropRect{W: 1, H: 1}

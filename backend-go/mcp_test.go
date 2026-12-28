@@ -290,3 +290,24 @@ func TestMCPPreviewReportsMasks(t *testing.T) {
 		t.Error("an unknown mask field should be refused")
 	}
 }
+
+func TestMCPPreviewFlips(t *testing.T) {
+	// The bird sits on the right of the frame, so on the left once flipped.
+	session := withTestSession(t, "bird.png", greyFrame(t, 40, 40, 220, 60, 28, 16, 36, 24))
+	var preview struct {
+		Masks []maskReport `json:"masks"`
+	}
+	callTool(t, "preview_edit", map[string]interface{}{
+		"session": session, "photo": "bird.png", "include_image": false, "flip": true,
+		"masks": []map[string]interface{}{{
+			"shapes":   []map[string]interface{}{{"kind": "rect", "x": 0.1, "y": 0.4, "w": 0.2, "h": 0.2}},
+			"exposure": 1,
+		}},
+	}, &preview)
+	if len(preview.Masks) != 1 {
+		t.Fatalf("masks = %+v", preview.Masks)
+	}
+	if m := preview.Masks[0]; m.Before.P50 != 60 || m.After.P50 <= 60 {
+		t.Errorf("mask before p50 %d, after %d: want it on the flipped bird", m.Before.P50, m.After.P50)
+	}
+}

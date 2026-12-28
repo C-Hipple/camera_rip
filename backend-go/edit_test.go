@@ -458,6 +458,65 @@ func TestRenderEditCrops(t *testing.T) {
 	}
 }
 
+// A flip comes before the crop and the masks, so both land on the photo as it
+// looks once mirrored.
+func TestRenderEditFlips(t *testing.T) {
+	src := gradientPNG(t, 100, 50)
+	at := func(edit photoEdit, x, y int) color.RGBA {
+		t.Helper()
+		out, err := renderEdit(src, edit)
+		if err != nil {
+			t.Fatalf("renderEdit() error = %v", err)
+		}
+		return color.RGBAModel.Convert(decodeBytes(t, out).At(x, y)).(color.RGBA)
+	}
+	orig := func(x, y int) color.RGBA { return at(photoEdit{Exposure: 0}, x, y) }
+
+	if got, want := at(photoEdit{Flip: true}, 10, 7), orig(89, 7); got != want {
+		t.Errorf("flipped pixel = %v, want its mirror image %v", got, want)
+	}
+	crop := &cropRect{X: 0.5, Y: 0, W: 0.5, H: 1}
+	if got, want := at(photoEdit{Flip: true, Crop: crop}, 0, 7), orig(49, 7); got != want {
+		t.Errorf("first pixel of a flipped right-hand crop = %v, want %v", got, want)
+	}
+	masked := photoEdit{Flip: true, Masks: []editMask{{
+		Shapes:   []maskShape{{Kind: "rect", X: 0, Y: 0, W: 0.3, H: 1}},
+		Exposure: 1,
+	}}}
+	if got := at(masked, 10, 7); got.B <= 128 {
+		t.Errorf("blue under the mask = %d, want it lifted on the flipped photo's left", got.B)
+	}
+	if got, want := at(masked, 89, 7), orig(10, 7); got != want {
+		t.Errorf("outside the mask = %v, want %v untouched", got, want)
+	}
+}
+
+// The flip applies to the photo as the browser shows it, so one stored on its
+// side is turned upright first.
+func TestRenderEditFlipsAfterOrientation(t *testing.T) {
+	out, err := renderEdit(jpegWithOrientation(t, 40, 20, 6), photoEdit{Flip: true})
+	if err != nil {
+		t.Fatalf("renderEdit() error = %v", err)
+	}
+	if b := decodeBytes(t, out).Bounds(); b.Dx() != 20 || b.Dy() != 40 {
+		t.Errorf("flipped photo is %v, want it upright at 20x40", b)
+	}
+	if got := exifOrientation(out); got != 1 {
+		t.Errorf("orientation = %d, want 1", got)
+	}
+}
+
+func TestEditPhotoHandlerRecordsAFlip(t *testing.T) {
+	directory := withTestSession(t, "shot.png", gradientPNG(t, 30, 30))
+	w := postJSON(t, editPhotoHandler, "/api/edit-photo", `{"directory":"`+directory+`","photo":"shot.png","flip":true}`)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"edited"`) {
+		t.Fatalf("flip returned %d: %s", w.Code, w.Body.String())
+	}
+	if !readEdits(directory)["shot.png"].Flip {
+		t.Error("the flip was not recorded")
+	}
+}
+
 func TestRenderEditAdjustsTone(t *testing.T) {
 	src := gradientPNG(t, 20, 20)
 
