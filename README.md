@@ -387,6 +387,7 @@ The project includes a Makefile with convenient commands:
 - **`make build`**: Build frontend and compile Go binary
 - **`make run`**: Run the compiled binary
 - **`make build-and-run`**: Build everything and start the server
+- **`make update`**: Rebuild and replace `~/.local/bin/camera-rip`, the installed copy a desktop launcher runs
 - **`make frontend`**: Build only the frontend
 - **`make clean`**: Remove all build artifacts
 

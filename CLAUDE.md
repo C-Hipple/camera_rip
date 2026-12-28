@@ -13,6 +13,7 @@ make install          # Install npm + Go dependencies
 make build            # Build frontend → copy to backend → compile Go binary
 make build-and-run    # Build everything and start server
 make run              # Run already-compiled binary
+make update           # Build, then replace ~/.local/bin/camera-rip (for a desktop launcher)
 make clean            # Remove build artifacts
 ```
 
