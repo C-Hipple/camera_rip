@@ -273,6 +273,9 @@ import and SD card controls step aside while it is open.
 - **Delete from Disk** deletes the photos from that folder for good
 - A photo that is a symlink to one elsewhere is replaced by a copy before it is
   edited or saved, so the photo it came from never changes
+- If the folder already has its own `unedited/` file for a photo, or another
+  program has changed a photo since you edited it here, editing it is refused
+  rather than overwriting anything; the message says which file to move
 - **Export RAW** moves the raw files sitting beside the selected photos; it does
   not look on the SD card
 

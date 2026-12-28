@@ -124,6 +124,9 @@ type photoEdit struct {
 	Horizon     float64    `json:"horizon"`         // 0-100, how far down the frame the sky pull reaches
 	Masks       []editMask `json:"masks,omitempty"` // local adjustments, stacked in order over the whole-photo ones
 	EditedAt    string     `json:"edited_at,omitempty"`
+	// Rendered is the SHA-256 of the file the edit produced, kept in an opened
+	// folder to notice a photo another program has replaced since.
+	Rendered string `json:"rendered,omitempty"`
 }
 
 // isIdentity reports whether the edit would leave the photo unchanged, in
@@ -680,6 +683,19 @@ func readEdits(directory string) map[string]photoEdit {
 		log.Printf("Ignoring unreadable edit record %s: %v", path, err)
 		return map[string]photoEdit{}
 	}
+	// In an opened folder the user may move a backup away, which leaves the
+	// photo as it stands with nothing to go back to: no longer edited.
+	if isFolderID(directory) {
+		for name := range edits {
+			original, err := safePhotoPath(directory, uneditedDirName, name)
+			if err == nil {
+				_, err = os.Stat(original)
+			}
+			if err != nil {
+				delete(edits, name)
+			}
+		}
+	}
 	return edits
 }
 
@@ -704,9 +720,13 @@ func writeEdits(directory string, edits map[string]photoEdit) error {
 
 // backedUpOriginals lists the photos in a session that have a backup in
 // unedited/. It is the ground truth for "this photo was edited": the sidecar
-// can be deleted by hand, the backup is what the revert actually needs.
+// can be deleted by hand, the backup is what the revert actually needs. Not in an
+// opened folder, where a file without a record may be the user's own.
 func backedUpOriginals(directory string) map[string]bool {
 	names := map[string]bool{}
+	if isFolderID(directory) {
+		return names
+	}
 	dir, err := safePhotoPath(directory, uneditedDirName)
 	if err != nil {
 		return names
@@ -791,7 +811,7 @@ func linkSelectedCopy(directory, filename string) {
 // called both by revert and by the delete-from-disk path, which would
 // otherwise leave an orphaned original behind.
 func removeEditArtifacts(directory, filename string) {
-	if !validPhotoName(filename) {
+	if !validPhotoName(filename) || !ownsBackup(directory, filename) {
 		return
 	}
 	if path, err := safePhotoPath(directory, uneditedDirName, filename); err == nil {
@@ -807,7 +827,8 @@ func removeEditArtifacts(directory, filename string) {
 	editsMu.Lock()
 	defer editsMu.Unlock()
 	edits := readEdits(directory)
-	if _, ok := edits[filename]; ok {
+	// A folder's record is already gone from what was read, with its backup.
+	if _, ok := edits[filename]; ok || isFolderID(directory) {
 		delete(edits, filename)
 		if err := writeEdits(directory, edits); err != nil {
 			log.Printf("Failed to update edit record for %s: %v", directory, err)
@@ -901,8 +922,10 @@ func readOriginal(directory, photo string) ([]byte, error) {
 	if err != nil {
 		return nil, failEdit(http.StatusBadRequest, "Invalid photo path")
 	}
-	if data, err := os.ReadFile(originalPath); err == nil {
-		return data, nil
+	if ownsBackup(directory, photo) {
+		if data, err := os.ReadFile(originalPath); err == nil {
+			return data, nil
+		}
 	}
 	photoPath, err := safePhotoPath(directory, photo)
 	if err != nil {
@@ -941,13 +964,20 @@ func applyPhotoEdit(directory, photo string, edit photoEdit) (saved photoEdit, r
 		return photoEdit{}, false, failEdit(http.StatusBadRequest, "Invalid photo path")
 	}
 
+	if err := checkFolderBackup(directory, photo, photoPath, originalPath); err != nil {
+		return photoEdit{}, false, err
+	}
+	if err := ownPhoto(directory, photoPath); err != nil {
+		if os.IsNotExist(err) {
+			return photoEdit{}, false, failEdit(http.StatusNotFound, "Photo not found")
+		}
+		log.Printf("Failed to copy linked photo %s: %v", photoPath, err)
+		return photoEdit{}, false, failEdit(http.StatusInternalServerError, "Failed to copy the photo into the folder")
+	}
+
 	if _, err := os.Stat(originalPath); os.IsNotExist(err) {
 		if _, err := os.Stat(photoPath); err != nil {
 			return photoEdit{}, false, failEdit(http.StatusNotFound, "Photo not found")
-		}
-		if err := ownPhoto(directory, photoPath); err != nil {
-			log.Printf("Failed to copy linked photo %s: %v", photoPath, err)
-			return photoEdit{}, false, failEdit(http.StatusInternalServerError, "Failed to copy the photo into the folder")
 		}
 		if err := os.MkdirAll(filepath.Dir(originalPath), 0755); err != nil {
 			return photoEdit{}, false, failEdit(http.StatusInternalServerError, "Failed to create backup directory")
@@ -976,6 +1006,10 @@ func applyPhotoEdit(directory, photo string, edit photoEdit) (saved photoEdit, r
 	dropThumbnail(directory, photo)
 
 	edit.EditedAt = time.Now().Format(time.RFC3339)
+	edit.Rendered = ""
+	if isFolderID(directory) {
+		edit.Rendered = contentSum(rendered)
+	}
 	editsMu.Lock()
 	edits := readEdits(directory)
 	edits[photo] = edit
@@ -1089,6 +1123,13 @@ func revertPhoto(directory, photo string) error {
 		return failEdit(http.StatusBadRequest, "Invalid photo path")
 	}
 
+	if !ownsBackup(directory, photo) {
+		return nil // never edited here, whatever is in unedited/
+	}
+	if err := checkFolderBackup(directory, photo, photoPath, originalPath); err != nil {
+		return err
+	}
+
 	original, err := os.ReadFile(originalPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1099,6 +1140,10 @@ func revertPhoto(directory, photo string) error {
 		return failEdit(http.StatusInternalServerError, "Failed to read the original photo")
 	}
 
+	if err := ownPhoto(directory, photoPath); err != nil && !os.IsNotExist(err) {
+		log.Printf("Failed to copy linked photo %s: %v", photoPath, err)
+		return failEdit(http.StatusInternalServerError, "Failed to copy the photo into the folder")
+	}
 	if err := writeFileAtomic(photoPath, original); err != nil {
 		log.Printf("Failed to restore original %s: %v", photoPath, err)
 		return failEdit(http.StatusInternalServerError, "Failed to restore the original photo")

@@ -278,6 +278,141 @@ func TestAFoldersOwnSelectedFilesAreKept(t *testing.T) {
 	}
 }
 
+// Nor is an unedited/ the folder came with the app's backup of anything.
+func TestAFoldersOwnUneditedFilesAreKept(t *testing.T) {
+	retouched, camera := pngBytes(t, color.White), pngBytes(t, color.Black)
+	id, dir := withTestFolder(t, map[string][]byte{"a.png": retouched})
+	photo, theirs := filepath.Join(dir, "a.png"), filepath.Join(dir, uneditedDirName, "a.png")
+	if err := os.Mkdir(filepath.Dir(theirs), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(theirs, camera, 0644); err != nil {
+		t.Fatal(err)
+	}
+	unchanged := func(when string) {
+		t.Helper()
+		if !bytes.Equal(readBytes(t, photo), retouched) || !bytes.Equal(readBytes(t, theirs), camera) {
+			t.Fatalf("%s changed the user's files", when)
+		}
+	}
+
+	w := httptest.NewRecorder()
+	editsHandler(w, httptest.NewRequest("GET", "/?directory="+id, nil))
+	if got := strings.TrimSpace(w.Body.String()); got != "{}" {
+		t.Errorf("edits = %s, want none", got)
+	}
+	if data, err := readOriginal(id, "a.png"); err != nil || !bytes.Equal(data, retouched) {
+		t.Errorf("the original was read from the user's unedited/ (%v)", err)
+	}
+	if _, _, err := applyPhotoEdit(id, "a.png", photoEdit{Exposure: 1}); err == nil {
+		t.Error("the edit went ahead with nowhere to keep the original")
+	}
+	unchanged("an edit")
+	if _, _, err := applyPhotoEdit(id, "a.png", photoEdit{}); err != nil {
+		t.Error(err)
+	}
+	if err := revertPhoto(id, "a.png"); err != nil {
+		t.Error(err)
+	}
+	unchanged("a revert")
+	postBody(t, deletePhotosHandler, map[string]interface{}{"directory": id, "files": []string{"a.png"}})
+	if !bytes.Equal(readBytes(t, theirs), camera) {
+		t.Error("deleting the photo took the user's unedited/ file with it")
+	}
+}
+
+func TestAPhotoReplacedSinceItsEditIsKept(t *testing.T) {
+	id, dir := withTestFolder(t, map[string][]byte{"a.png": pngBytes(t, color.RGBA{60, 60, 60, 255})})
+	library := filepath.Join(photoBaseDir, "a.png")
+	replacement := pngBytes(t, color.White)
+	if err := os.WriteFile(library, replacement, 0644); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 2; i++ { // editing again is not a replacement
+		if _, _, err := applyPhotoEdit(id, "a.png", photoEdit{Exposure: float64(i) / 2}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	photo := filepath.Join(dir, "a.png")
+	if err := os.Remove(photo); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(library, photo); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := applyPhotoEdit(id, "a.png", photoEdit{Exposure: 1}); err == nil {
+		t.Error("the edit rendered the old original over the new photo")
+	}
+	if err := revertPhoto(id, "a.png"); err == nil {
+		t.Error("the revert put the old original over the new photo")
+	}
+	if !bytes.Equal(readBytes(t, library), replacement) || !bytes.Equal(readBytes(t, photo), replacement) {
+		t.Fatal("the new photo was changed")
+	}
+
+	// Moving the old original away, as the message says, clears the way.
+	if err := os.Rename(filepath.Join(dir, uneditedDirName, "a.png"), filepath.Join(dir, "old.png")); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(readEdits(id)); n != 0 {
+		t.Errorf("%d photos still count as edited, want 0", n)
+	}
+	if _, _, err := applyPhotoEdit(id, "a.png", photoEdit{Exposure: -1}); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(readBytes(t, library), replacement) {
+		t.Error("the edit was written through the link into the library")
+	}
+	if !bytes.Equal(readBytes(t, filepath.Join(dir, uneditedDirName, "a.png")), replacement) {
+		t.Error("the new photo was not kept as the original")
+	}
+}
+
+// Opening a folder that contains the library, such as ~/Pictures, puts the
+// library's photos under it without making them its own.
+func TestLinksFurtherDownInTheFolderAreCopiedToo(t *testing.T) {
+	original := pngBytes(t, color.RGBA{60, 60, 60, 255})
+	_, dir := withTestFolder(t, nil)
+	id, err := openFolder(filepath.Dir(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir = filepath.Dir(dir)
+	session := filepath.Join(photoBaseDir, "2026-01-01 Hike")
+	if err := os.MkdirAll(session, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Join(session, "edit.png"), filepath.Join(session, "save.png"), filepath.Join(dir, "beside.png")} {
+		if err := os.WriteFile(path, original, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	links := map[string]string{
+		"edit.png": filepath.Join(session, "edit.png"),
+		"save.png": filepath.Join(session, "save.png"),
+		"link.png": filepath.Join(dir, "beside.png"),
+	}
+	for name, target := range links {
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	save(t, id, `"save.png"`)
+	for _, name := range []string{"edit.png", "link.png", "save.png"} { // the last is saved already
+		if _, _, err := applyPhotoEdit(id, name, photoEdit{Exposure: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, target := range links {
+		if info, err := os.Lstat(target); err != nil || !info.Mode().IsRegular() || !bytes.Equal(readBytes(t, target), original) {
+			t.Errorf("working on %s changed the photo it links to", name)
+		}
+	}
+	assertMoved(t, filepath.Join(dir, "save.png"), filepath.Join(dir, "selected", "save.png"), string(readBytes(t, filepath.Join(dir, "save.png"))))
+}
+
 func TestFoldersStayOutOfImporting(t *testing.T) {
 	id, dir := withTestFolder(t, map[string][]byte{"100_IMG_0001.JPG": []byte("x"), "100_IMG_0001.CR3": []byte("raw"), "100_IMG_0002.JPG": nil})
 

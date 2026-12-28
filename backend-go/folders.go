@@ -267,8 +267,13 @@ func ownPhoto(directory, path string) error {
 	if err != nil {
 		return err
 	}
-	if strings.HasPrefix(target, dir+string(os.PathSeparator)) {
-		return nil // saved already: it lives in selected/
+	// Only the links the app leaves behind lead to the photo itself: the file of
+	// the same name in selected/, or in selected/raw/. Any other target is some
+	// other photo, even one further down inside this folder.
+	for _, saved := range []string{filepath.Join(dir, "selected"), filepath.Join(dir, "selected", "raw")} {
+		if saved, err := filepath.EvalSymlinks(saved); err == nil && target == filepath.Join(saved, filepath.Base(path)) {
+			return nil
+		}
 	}
 
 	tmp, err := os.CreateTemp(dir, ".own.tmp")
@@ -305,6 +310,59 @@ func keepsOwnSelected(directory, photo, selected string) bool {
 	}
 	here, err := os.Stat(photo)
 	return err == nil && !os.SameFile(here, there)
+}
+
+// ownsBackup reports whether unedited/photo is a backup the app made. In a
+// session nothing else writes there. A folder may have come with an unedited/ of
+// the user's making, so there it takes a record of the edit to say so.
+func ownsBackup(directory, photo string) bool {
+	if !isFolderID(directory) {
+		return true
+	}
+	editsMu.Lock()
+	defer editsMu.Unlock()
+	_, ok := readEdits(directory)[photo]
+	return ok
+}
+
+// checkFolderBackup refuses to rewrite a photo in an opened folder when what is
+// in unedited/ is not the original of the photo as it stands: a file of the
+// user's own, or the original of a photo since replaced by another program.
+// Rendering from it would overwrite a photo there is no other copy of.
+func checkFolderBackup(directory, photo, photoPath, originalPath string) error {
+	if !isFolderID(directory) {
+		return nil
+	}
+	if _, err := os.Stat(originalPath); err != nil {
+		return nil // nothing there to mistake for it
+	}
+	editsMu.Lock()
+	edit, recorded := readEdits(directory)[photo]
+	editsMu.Unlock()
+	if !recorded {
+		return failEdit(http.StatusConflict, fmt.Sprintf(
+			"This folder already has its own %s/%s, which is where the original would be kept. Move or rename that file first.", uneditedDirName, photo))
+	}
+	if edit.Rendered == "" {
+		return nil
+	}
+	data, err := os.ReadFile(photoPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return failEdit(http.StatusInternalServerError, "Failed to read the photo")
+	}
+	if contentSum(data) != edit.Rendered {
+		return failEdit(http.StatusConflict, fmt.Sprintf(
+			"%s was changed by another program since it was edited here, so %s/%s is no longer its original. Move or rename that file first.", photo, uneditedDirName, photo))
+	}
+	return nil
+}
+
+func contentSum(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }
 
 // localOnly guards the endpoints that take any path on this machine. The web UI
