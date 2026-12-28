@@ -867,6 +867,7 @@ test('the editor posts the slider values and flags the photo as edited', async (
   await waitFor(() => expect(postedTo('/api/edit-photo')).toEqual({
     directory: 'session-1',
     photo: '100_IMG_0001.JPG',
+    flip: false,
     crop: null,
     temperature: 12,
     tint: -8,

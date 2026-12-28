@@ -1082,10 +1082,10 @@ function App() {
         setIsUploadingToGallery(false);
     };
 
-    // Apply the editor's crop, tone, sky-balance and mask adjustments to the photo. The
+    // Apply the editor's flip, crop, tone, sky-balance and mask adjustments to the photo. The
     // backend renders from the pristine original every time, so re-editing
     // never compounds: whatever the sliders say is what the photo becomes.
-    const handleApplyEdit = async ({ crop, temperature, tint, exposure, black, highlights, shadows, sky, horizon, masks }) => {
+    const handleApplyEdit = async ({ flip, crop, temperature, tint, exposure, black, highlights, shadows, sky, horizon, masks }) => {
         const filename = editPhoto;
         if (!filename) return;
         setIsSavingEdit(true);
@@ -1096,7 +1096,7 @@ function App() {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     directory: currentDirectory, photo: filename,
-                    crop, temperature, tint, exposure, black, highlights, shadows, sky, horizon,
+                    flip: Boolean(flip), crop, temperature, tint, exposure, black, highlights, shadows, sky, horizon,
                     masks: masks || []
                 })
             });
