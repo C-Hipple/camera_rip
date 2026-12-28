@@ -241,7 +241,86 @@
   color: #ebdbb2;
   border: 1px solid #a89984;
   width: 100%;
+  box-sizing: border-box;
   text-overflow: ellipsis;
+}
+
+.directory-selector:focus {
+  outline: none;
+  border-color: #d79921;
+  box-shadow: 0 0 5px #d79921;
+}
+
+.directory-selector::placeholder {
+  color: #a89984;
+}
+
+.directory-selector-wrap {
+  position: relative;
+}
+
+/* Chevron, so the field still reads as a dropdown */
+.directory-selector-wrap .directory-selector {
+  padding-right: 24px;
+}
+
+.directory-selector-wrap::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  right: 10px;
+  width: 6px;
+  height: 6px;
+  border-right: 2px solid #a89984;
+  border-bottom: 2px solid #a89984;
+  transform: translateY(-70%) rotate(45deg);
+  pointer-events: none;
+}
+
+.directory-options {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 50;
+  overflow-y: auto;
+  background-color: #3c3836;
+  border: 1px solid #a89984;
+  border-radius: 5px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+  font-size: 0.85rem;
+  text-align: left;
+}
+
+.directory-options.up {
+  top: auto;
+  bottom: calc(100% + 4px);
+}
+
+.directory-options ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.directory-option {
+  padding: 8px;
+  color: #ebdbb2;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.directory-option.current {
+  color: #fabd2f;
+}
+
+.directory-option.active {
+  background-color: #504945;
+}
+
+.directory-no-matches {
+  padding: 8px;
+  color: #a89984;
 }
 
 .import-button {
