@@ -1,4 +1,9 @@
-.PHONY: all clean build frontend backend run install
+.PHONY: all clean build frontend backend run install update
+
+# Where `make update` installs the binary, for a desktop launcher to run
+BINDIR ?= $(HOME)/.local/bin
+# The systemd user unit such a launcher runs the server in, if it uses one
+UNIT ?= camera-rip
 
 # Default target
 all: build
@@ -30,6 +35,15 @@ backend: copy-frontend
 # Build everything
 build: backend
 	@echo "Build complete! Binary is at backend-go/camera-rip"
+
+# Rebuild and replace the installed binary, restarting the server if it is running as $(UNIT)
+update: install build
+	@mkdir -p "$(BINDIR)"
+	install -m 755 backend-go/camera-rip "$(BINDIR)/camera-rip"
+	@if systemctl --user is-active -q $(UNIT) 2>/dev/null; then \
+		systemctl --user restart $(UNIT) && echo "Restarted the running server."; \
+	fi
+	@echo "Updated $(BINDIR)/camera-rip"
 
 # Run the application (without rebuilding)
 run:
