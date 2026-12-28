@@ -164,20 +164,20 @@ func TestExportRaw(t *testing.T) {
 
 	// Saved first, so the raw is already a link when it is exported.
 	save(t, directory, `"100_IMG_0001.CR3"`)
-	if found, err := exportRaw(dir, rawDir, "100_IMG_0001", card); !found || err != nil {
+	if found, err := exportRaw(directory, dir, rawDir, "100_IMG_0001", card); !found || err != nil {
 		t.Fatalf("exportRaw = %v, %v", found, err)
 	}
 	moved := filepath.Join(rawDir, "100_IMG_0001.CR3")
 	assertMoved(t, filepath.Join(dir, "100_IMG_0001.CR3"), moved, "imported")
 	assertMoved(t, filepath.Join(dir, "selected", "100_IMG_0001.CR3"), moved, "imported")
 
-	if found, err := exportRaw(dir, rawDir, "100_IMG_0002", card); !found || err != nil {
+	if found, err := exportRaw(directory, dir, rawDir, "100_IMG_0002", card); !found || err != nil {
 		t.Fatalf("exportRaw from the card = %v, %v", found, err)
 	}
 	if info, err := os.Lstat(filepath.Join(card, "DCIM", "100CANON", "IMG_0002.CR3")); err != nil || !info.Mode().IsRegular() {
 		t.Error("the card's raw file was touched")
 	}
-	if found, _ := exportRaw(dir, rawDir, "100_IMG_0003", card); found {
+	if found, _ := exportRaw(directory, dir, rawDir, "100_IMG_0003", card); found {
 		t.Error("found a raw file that does not exist")
 	}
 }

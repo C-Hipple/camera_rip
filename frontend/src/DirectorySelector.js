@@ -1,9 +1,13 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 
+// An opened folder's name is an id, so it goes by its label.
+const directoryName = (dir) => dir.label || dir.name;
+
 // Sessions read "2025-12-11 Holiday Party (12 / 200)" in the selector: how many
 // of the folder's photos made it into its selected/ folder, so an old import's
 // yield is visible without opening it.
-const formatDirectoryLabel = (dir) => `${dir.name} (${dir.selected_count} / ${dir.photo_count})`;
+const formatDirectoryLabel = (dir) =>
+    `${directoryName(dir)} (${dir.missing ? 'not found' : `${dir.selected_count} / ${dir.photo_count}`})`;
 
 // Every word typed has to appear somewhere in the folder's name, in any order,
 // so "hike 2025" finds "2025-11-02 Hike". The counts are not searched: a "12"
@@ -11,7 +15,7 @@ const formatDirectoryLabel = (dir) => `${dir.name} (${dir.selected_count} / ${di
 export const filterDirectories = (directories, query) => {
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
     return directories.filter(dir => {
-        const name = dir.name.toLowerCase();
+        const name = directoryName(dir).toLowerCase();
         return words.every(word => name.includes(word));
     });
 };
@@ -20,7 +24,8 @@ const LIST_MAX_HEIGHT = 300;
 const LIST_MARGIN = 12; // The gap to the field plus a little air at the window's edge
 
 // The session dropdown. Closed, it shows the open session; focusing it empties
-// the field for a search and lists the sessions that match.
+// the field for a search and lists the sessions that match. Folders opened from
+// outside the library come first, under a heading of their own.
 function DirectorySelector({ directories, value, onChange }) {
     const [isOpen, setIsOpen] = useState(false);
     const [query, setQuery] = useState('');
@@ -31,9 +36,11 @@ function DirectorySelector({ directories, value, onChange }) {
     const wrapRef = useRef(null);
     const listId = useId();
 
+    const hasFolders = directories.some(dir => dir.folder);
+    const ordered = [...directories.filter(dir => dir.folder), ...directories.filter(dir => !dir.folder)];
     const current = directories.find(dir => dir.name === value);
     const currentLabel = current ? formatDirectoryLabel(current) : value;
-    const matches = filterDirectories(directories, query);
+    const matches = filterDirectories(ordered, query);
     // The list can shrink under the highlight when the sessions are refetched.
     const active = Math.min(highlighted, matches.length - 1);
 
@@ -54,7 +61,7 @@ function DirectorySelector({ directories, value, onChange }) {
 
     const open = () => {
         setQuery('');
-        setHighlighted(Math.max(0, directories.findIndex(dir => dir.name === value)));
+        setHighlighted(Math.max(0, ordered.findIndex(dir => dir.name === value)));
         // The field sits low in the sidebar, so on a short window the list has
         // to open upwards to be seen.
         const rect = inputRef.current.getBoundingClientRect();
@@ -124,12 +131,17 @@ function DirectorySelector({ directories, value, onChange }) {
                     onMouseDown={(e) => e.preventDefault()}
                 >
                     <ul id={listId} role="listbox" aria-label="Imported folders">
-                        {matches.map((dir, i) => (
+                        {matches.map((dir, i) => (<React.Fragment key={dir.name}>
+                            {hasFolders && (i === 0 || Boolean(dir.folder) !== Boolean(matches[i - 1].folder)) && (
+                                <li role="presentation" className="directory-group">
+                                    {dir.folder ? 'Folders' : 'Imported sessions'}
+                                </li>
+                            )}
                             <li
-                                key={dir.name}
                                 id={`${listId}-${i}`}
                                 ref={i === active ? activeRef : null}
                                 role="option"
+                                title={dir.path}
                                 aria-selected={dir.name === value}
                                 className={`directory-option ${i === active ? 'active' : ''} ${dir.name === value ? 'current' : ''}`}
                                 onMouseMove={() => setHighlighted(i)}
@@ -137,7 +149,7 @@ function DirectorySelector({ directories, value, onChange }) {
                             >
                                 {formatDirectoryLabel(dir)}
                             </li>
-                        ))}
+                        </React.Fragment>))}
                     </ul>
                     {matches.length === 0 && (
                         <div className="directory-no-matches" role="status">No matching folders</div>

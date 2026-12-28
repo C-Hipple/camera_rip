@@ -6,6 +6,7 @@ import PhotoViewer from './PhotoViewer';
 import ConfirmModal from './ConfirmModal';
 import RenameModal from './RenameModal';
 import DirectorySelector from './DirectorySelector';
+import OpenFolderModal from './OpenFolderModal';
 import GalleryUploadModal from './GalleryUploadModal';
 import { captureVideoFrame, findViewerVideo } from './videoFrame';
 import EditModal from './EditModal';
@@ -109,6 +110,33 @@ const prunePendingSelections = (directories) => {
     } catch (e) { /* best-effort */ }
 };
 
+// Work in an opened folder can go on for days, so a reload comes back to it
+// rather than to the newest session. Best-effort like the stash above.
+const LAST_FOLDER_KEY = 'camera-rip.last-folder';
+
+const readLastFolder = () => {
+    try {
+        return localStorage.getItem(LAST_FOLDER_KEY);
+    } catch (e) {
+        return null;
+    }
+};
+
+const writeLastFolder = (name) => {
+    try {
+        if (name) localStorage.setItem(LAST_FOLDER_KEY, name); else localStorage.removeItem(LAST_FOLDER_KEY);
+    } catch (e) { /* best-effort */ }
+};
+
+// What to show first: the folder the server was started on, else the folder
+// being worked in when the page was last open, else the newest session.
+const pickFirstDirectory = (directories) => {
+    const last = readLastFolder();
+    return directories.find(dir => dir.start)
+        || directories.find(dir => dir.folder && !dir.missing && dir.name === last)
+        || directories[0];
+};
+
 // Photos in no scene look themselves up in this rather than a fresh Map.
 const NO_SCENES = new Map();
 // Likewise when no photo is a GIF frame.
@@ -188,6 +216,10 @@ function App() {
     const [isLoadingPreview, setIsLoadingPreview] = useState(false);
     const [showRenameModal, setShowRenameModal] = useState(false);
     const [isRenaming, setIsRenaming] = useState(false);
+    const [showOpenFolder, setShowOpenFolder] = useState(false);
+    const [isOpeningFolder, setIsOpeningFolder] = useState(false);
+    const [openFolderError, setOpenFolderError] = useState('');
+    const [isRefreshing, setIsRefreshing] = useState(false);
     const [photoMetadata, setPhotoMetadata] = useState(null);
     const [newFolderName, setNewFolderName] = useState(() => formatFolderTimestamp(new Date()));
     const [folderNameEdited, setFolderNameEdited] = useState(false);
@@ -235,6 +267,17 @@ function App() {
     // The review state as of the last render, for the focus check, which
     // finishes long after the click that started it.
     const reviewStateRef = useRef({ directory: '', photos: [], selected: new Set(), saved: new Set() });
+
+    // Set while a folder opened from elsewhere is on screen rather than an
+    // imported session. Nothing to do with the camera or its card applies to
+    // one, so all of that steps aside.
+    const currentFolder = directories.find(dir => dir.folder && dir.name === currentDirectory) || null;
+    const isFolder = Boolean(currentFolder);
+    const place = isFolder ? 'folder' : 'session';
+
+    useEffect(() => {
+        if (currentDirectory) writeLastFolder(isFolder ? currentDirectory : null);
+    }, [currentDirectory, isFolder]);
 
     useEffect(() => {
         reviewStateRef.current = { directory: currentDirectory, photos, selected: selectedPhotos, saved: savedPhotos };
@@ -294,7 +337,7 @@ function App() {
                     setDirectories(data);
                     prunePendingSelections(data.map(dir => dir.name));
                     if (data.length > 0 && !currentDirectory) {
-                        switchDirectory(data[0].name);
+                        switchDirectory(pickFirstDirectory(data).name);
                     }
                 }
             })
@@ -345,6 +388,7 @@ function App() {
     }, [galleryConfig.configured, isGalleryModalOpen]);
 
     const fetchImportPreview = useCallback(async () => {
+        if (isFolder) return;
         setIsLoadingPreview(true);
         try {
             const response = await fetch(`${API_URL}/api/import-preview`, {
@@ -371,7 +415,7 @@ function App() {
             setImportPreview(null);
         }
         setIsLoadingPreview(false);
-    }, [sinceDate, untilDate, skipDuplicates, addToCurrentBatch, currentDirectory, importVideos, importRaws]);
+    }, [sinceDate, untilDate, skipDuplicates, addToCurrentBatch, currentDirectory, importVideos, importRaws, isFolder]);
 
     // Detect trash (.Trashes, .Trash-1000) and OS metadata folders
     // (.fseventsd, .Spotlight-V100, ...) left on the SD card by macOS/Linux.
@@ -710,10 +754,12 @@ function App() {
                 if (data.error) {
                     toast.update(toastId, { render: data.error, type: "error", isLoading: false, autoClose: 5000 });
                 } else {
-                    toast.update(toastId, { render: data.message, type: "success", isLoading: false, autoClose: 5000 });
-                    // Move selected to saved and clear selected
-                    setSavedPhotos(new Set(allFilesToSave));
-                    setSelectedPhotos(new Set());
+                    // Not saved: an opened folder's selected/ has a file of its own by that name
+                    const kept = new Set(data.kept || []);
+                    toast.update(toastId, { render: data.message, type: kept.size > 0 ? "warning" : "success", isLoading: false, autoClose: kept.size > 0 ? 8000 : 5000 });
+                    // Move selected to saved, leaving only those selected
+                    setSavedPhotos(new Set(allFilesToSave.filter(name => !kept.has(name))));
+                    setSelectedPhotos(kept);
                     fetchExportStatus(); // Update export status after save
                     fetchDirectories(); // Selector counts moved with the save
                 }
@@ -738,10 +784,10 @@ function App() {
             if (response.ok) {
                 const message = `Exported ${data.copied} raw files (${data.skipped} already existed, ${data.not_found} not found)`;
                 toast.update(toastId, { render: message, type: "success", isLoading: false, autoClose: 5000 });
-                fetchExportStatus(); // Update export status after export
             } else {
-                toast.update(toastId, { render: data.error || 'An unknown error occurred.', type: "error", isLoading: false, autoClose: 5000 });
+                toast.update(toastId, { render: data.error || 'An unknown error occurred.', type: "error", isLoading: false, autoClose: 8000 });
             }
+            fetchExportStatus(); // Some may have been exported even if others failed
         } catch (err) {
             toast.update(toastId, { render: "Failed to export raw files.", type: "error", isLoading: false, autoClose: 5000 });
         }
@@ -966,6 +1012,91 @@ function App() {
         setIsRenaming(false);
     };
 
+    // Point the app at a folder anywhere on the machine. The reply carries the
+    // directory list with the folder in it, so both change in one update.
+    const handleOpenFolder = async (path) => {
+        setIsOpeningFolder(true);
+        setOpenFolderError('');
+        try {
+            const response = await fetch(`${API_URL}/api/open-folder`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ path })
+            });
+            const data = await response.json();
+            if (response.ok) {
+                setDirectories(data.directories);
+                if (data.directory !== currentDirectory) switchDirectory(data.directory);
+                setCarouselFilter('all');
+                setShowOpenFolder(false);
+            } else {
+                setOpenFolderError(data.error || 'Failed to open the folder.');
+            }
+        } catch (err) {
+            setOpenFolderError('Failed to open the folder.');
+        }
+        setIsOpeningFolder(false);
+    };
+
+    // Take the folder off the list. Nothing in it changes on disk; only marks
+    // not yet saved are forgotten.
+    const handleCloseFolder = async () => {
+        try {
+            const response = await fetch(`${API_URL}/api/close-folder`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ directory: currentDirectory })
+            });
+            const data = await response.json();
+            if (!response.ok) {
+                toast.error(data.error || 'Failed to close the folder.');
+                return;
+            }
+            writeLastFolder(null);
+            prunePendingSelections(data.directories.map(dir => dir.name));
+            setEdits({});
+            setSelectedPhotos(new Set());
+            setSavedPhotos(new Set());
+            setDeletedPhotos(new Set());
+            setDirectories(data.directories);
+            switchDirectory(data.directories.length > 0 ? data.directories[0].name : '');
+        } catch (err) {
+            toast.error('Failed to close the folder.');
+        }
+    };
+
+    // Photos come and go in an opened folder without the app's doing, so read
+    // it again, staying on the photo on screen and keeping the marks on what is
+    // still there.
+    const handleRefreshFolder = async () => {
+        const directory = currentDirectory;
+        const query = `directory=${encodeURIComponent(directory)}`;
+        setIsRefreshing(true);
+        try {
+            const [photoList, savedList, editList] = await Promise.all(
+                ['photos', 'selected-photos', 'edits'].map(name => fetch(`${API_URL}/api/${name}?${query}`).then(res => res.json())));
+            if (reviewStateRef.current.directory === directory) {
+                const saved = new Set(savedList);
+                const here = new Set(photoList);
+                const keep = prev => new Set(Array.from(prev).filter(name => here.has(name) && !saved.has(name)));
+                const now = Date.now();
+                setSavedPhotos(saved);
+                setSelectedPhotos(keep);
+                setDeletedPhotos(keep);
+                setEdits(editList);
+                // A photo may have been rewritten under the same name
+                setPhotoVersions(Object.fromEntries(photoList.map(name => [name, now])));
+                setPhotos(photoList);
+                if (carouselFilter === 'all') setCurrentIndex(Math.max(0, photoList.indexOf(currentPhotoNameRef.current)));
+            }
+        } catch (err) {
+            toast.error('Could not read the folder.');
+        }
+        fetchExportStatus(); // raw files may have been added beside the photos
+        fetchDirectories();
+        setIsRefreshing(false);
+    };
+
     // Open the upload form for a photo or video. A video's poster is grabbed
     // now, from the player on screen, so the frame the user paused on is the
     // one the gallery shows.
@@ -1078,6 +1209,28 @@ function App() {
         setIsUploadingToGallery(false);
     };
 
+    // An edit never reaches a file an opened folder came with in selected/, so
+    // the photo may no longer be the one saved there, or be it again once
+    // restored. Ask, and say so if the copy was left behind.
+    const recheckSaved = async (filename) => {
+        if (!isFolder) return;
+        const directory = currentDirectory;
+        try {
+            const response = await fetch(`${API_URL}/api/selected-photos?directory=${encodeURIComponent(directory)}`);
+            const saved = new Set(await response.json());
+            const review = reviewStateRef.current;
+            if (!response.ok || review.directory !== directory) return;
+            setSavedPhotos(saved);
+            setSelectedPhotos(prev => new Set(Array.from(prev).filter(name => !saved.has(name))));
+            setDeletedPhotos(prev => new Set(Array.from(prev).filter(name => !saved.has(name))));
+            if (review.saved.has(filename) && !saved.has(filename)) {
+                toast.warning(`The copy of ${filename} in selected/ was there before, so it was left as it is, without this change.`, { autoClose: 8000 });
+            }
+        } catch (err) {
+            console.error('Failed to recheck saved photos:', err);
+        }
+    };
+
     // Apply the editor's flip, crop, tone, sky-balance and mask adjustments to the photo. The
     // backend renders from the pristine original every time, so re-editing
     // never compounds: whatever the sliders say is what the photo becomes.
@@ -1109,6 +1262,7 @@ function App() {
                     return next;
                 });
                 bumpPhotoVersion(filename);
+                recheckSaved(filename);
                 if (reverted) setCompareOriginal(false);
                 toast.update(toastId, {
                     render: reverted ? `Restored ${filename}` : `Edited ${filename}`,
@@ -1144,6 +1298,7 @@ function App() {
                     return next;
                 });
                 bumpPhotoVersion(filename);
+                recheckSaved(filename);
                 setCompareOriginal(false);
                 toast.update(toastId, { render: `Restored ${filename}`, type: "success", isLoading: false, autoClose: 4000 });
                 setEditPhoto(null);
@@ -1268,6 +1423,8 @@ function App() {
             if (editPhoto) return;
             // ...and so does the GIF maker (it handles Escape).
             if (showGifModal) return;
+            // ...and the folder picker, whose clicks can leave the focus here.
+            if (showOpenFolder) return;
             if (filteredPhotos.length === 0) return;
             const currentPhotoName = filteredPhotos[currentIndex];
 
@@ -1327,7 +1484,7 @@ function App() {
         return () => {
             window.removeEventListener('keydown', handleKeyDown);
         };
-    }, [currentIndex, filteredPhotos, handleSelection, handleDeletion, toggleSceneOthers, toggleWholeScene, toggleGifFrame, toggleSceneGif, navigate, pinnedPhoto, deletedPhotos, isFullscreen, editPhoto, showGifModal, edits, compareOriginal, openEditor]);
+    }, [currentIndex, filteredPhotos, handleSelection, handleDeletion, toggleSceneOthers, toggleWholeScene, toggleGifFrame, toggleSceneGif, navigate, pinnedPhoto, deletedPhotos, isFullscreen, editPhoto, showGifModal, showOpenFolder, edits, compareOriginal, openEditor]);
 
     const currentPhotoName = filteredPhotos.length > 0 && currentIndex < filteredPhotos.length
         ? filteredPhotos[currentIndex]
@@ -1539,7 +1696,7 @@ function App() {
                                 onClick={() => handleSelection(currentPhotoName, !isSelected)}
                                 disabled={isSaved || isDeleted}
                                 className={`select-toggle-button ${isSaved ? 'saved' : (isSelected ? 'selected' : '')}`}
-                                title={isSaved ? 'Already saved to this session’s selected folder' : (isSelected ? 'Unselect this photo (x)' : 'Select this photo (s)')}>
+                                title={isSaved ? 'Already saved to the selected folder' : (isSelected ? 'Unselect this photo (x)' : 'Select this photo (s)')}>
                                 {isSaved ? 'SAVED' : (isSelected
                                     ? <>Unselect<kbd aria-hidden="true">x</kbd></>
                                     : <>Select<kbd aria-hidden="true">s</kbd></>)}
@@ -1613,7 +1770,7 @@ function App() {
                 onClose={() => setShowDeletePhotosModal(false)}
                 onConfirm={handleDeletePhotos}
                 title="Delete Photos from Hard Drive"
-                message={`This will permanently delete ${deletedPhotos.size} photo(s) from your hard drive. This action cannot be undone. Are you sure you want to continue?`}
+                message={`This will permanently delete ${deletedPhotos.size} photo(s) from ${isFolder ? currentFolder.path : 'your hard drive'}. This action cannot be undone. Are you sure you want to continue?`}
                 confirmText="Delete"
                 cancelText="Cancel"
                 confirmButtonClass="delete-confirm"
@@ -1624,6 +1781,13 @@ function App() {
                 onConfirm={handleRenameDirectory}
                 initialValue={currentDirectory}
                 isBusy={isRenaming}
+            />
+            <OpenFolderModal
+                isOpen={showOpenFolder}
+                onClose={() => setShowOpenFolder(false)}
+                onOpen={handleOpenFolder}
+                isBusy={isOpeningFolder}
+                error={openFolderError}
             />
             <GalleryUploadModal
                 isOpen={Boolean(galleryUploadPhoto)}
@@ -1667,6 +1831,27 @@ function App() {
                             </p>
                         </div>
                     )}
+                    {isFolder && (
+                        <div className="open-folder-panel">
+                            <span className="open-folder-label">Folder</span>
+                            <span className="open-folder-path">{currentFolder.path}</span>
+                            <button
+                                onClick={handleRefreshFolder}
+                                disabled={isRefreshing}
+                                className="rename-button"
+                                title="Look for photos added to or removed from this folder">
+                                {isRefreshing ? 'Refreshing...' : 'Refresh'}
+                            </button>
+                            <button
+                                onClick={handleCloseFolder}
+                                className="close-folder-button"
+                                title="Take this folder off the list. Its photos stay as they are.">
+                                Close Folder
+                            </button>
+                        </div>
+                    )}
+                    {/* Importing only concerns sessions */}
+                    {!isFolder && (<>
                     <div className="date-range-container">
                         <div className="date-picker-container">
                             <label htmlFor="since-date">From:</label>
@@ -1825,6 +2010,7 @@ function App() {
                             </div>
                         </div>
                     )}
+                    </>)}
                 </div>
 
                 <div className="sidebar-controls">
@@ -1835,7 +2021,14 @@ function App() {
                             onChange={switchDirectory}
                         />
                     )}
-                    {currentDirectory && (
+                    <button
+                        onClick={() => { setOpenFolderError(''); setShowOpenFolder(true); }}
+                        className="open-folder-button"
+                        title="Review and edit the photos in any folder, without importing them"
+                    >
+                        Open Folder…
+                    </button>
+                    {currentDirectory && !isFolder && (
                         <button
                             onClick={() => setShowRenameModal(true)}
                             disabled={isRenaming}
@@ -1844,7 +2037,7 @@ function App() {
                             Rename Folder
                         </button>
                     )}
-                    {sdSpace && (
+                    {!isFolder && sdSpace && (
                         <div className="sd-space">
                             <div className="sd-space-header">
                                 <span className="sd-space-title">SD card{sdSpace.name ? ` · ${sdSpace.name}` : ''}</span>
@@ -1862,14 +2055,16 @@ function App() {
                             </div>
                         </div>
                     )}
-                    <button
-                        onClick={() => setShowDeleteModal(true)}
-                        disabled={isDeleting}
-                        className="delete-button"
-                    >
-                        {isDeleting ? 'Deleting...' : 'Delete Already Imported from SD Card'}
-                    </button>
-                    {sdCleanup && sdCleanup.usb_connected && sdCleanup.items && sdCleanup.items.length > 0 && (
+                    {!isFolder && (
+                        <button
+                            onClick={() => setShowDeleteModal(true)}
+                            disabled={isDeleting}
+                            className="delete-button"
+                        >
+                            {isDeleting ? 'Deleting...' : 'Delete Already Imported from SD Card'}
+                        </button>
+                    )}
+                    {!isFolder && sdCleanup && sdCleanup.usb_connected && sdCleanup.items && sdCleanup.items.length > 0 && (
                         <div className="sd-cleanup">
                             <div className="sd-cleanup-title">SD card clutter detected</div>
                             {sdCleanup.items.map(item => (
@@ -2103,11 +2298,20 @@ function App() {
                             </>
                         )}
                     </>
+                ) : currentFolder ? (
+                    <div className="welcome-message">
+                        <h1>{currentFolder.label}</h1>
+                        {currentFolder.missing
+                            ? <p><code>{currentFolder.path}</code> can&apos;t be found. If it is on a drive, connect it and press Refresh.</p>
+                            : currentFolder.photo_count > 0
+                                ? <p>Loading photos…</p>
+                                : <p>No photos in <code>{currentFolder.path}</code> yet. Copy some in and press Refresh.</p>}
+                    </div>
                 ) : (
                     <div className="welcome-message">
                         <h1>Photo Selector</h1>
                         <p>No photo directories found in <code>~/Pictures/photos</code>.</p>
-                        <p>Connect a camera and use the Import button below to get started.</p>
+                        <p>Connect a camera and use the Import button below to get started, or open any folder of photos with Open Folder.</p>
                     </div>
                 )}
 
@@ -2136,7 +2340,7 @@ function App() {
                                 onClick={() => handleSelection(currentPhotoName, !isSelected)}
                                 disabled={filteredPhotos.length === 0 || photos.length === 0 || isSaved || isDeleted || !currentPhotoName}
                                 className={`select-toggle-button ${isSaved ? 'saved' : (isSelected ? 'selected' : '')}`}
-                                title={isSaved ? 'Already saved to this session’s selected folder' : (isSelected ? 'Unselect this photo (x)' : 'Select this photo (s)')}>
+                                title={isSaved ? 'Already saved to the selected folder' : (isSelected ? 'Unselect this photo (x)' : 'Select this photo (s)')}>
                                 {isSaved ? 'SAVED' : (isSelected
                                     ? <>Unselect<kbd aria-hidden="true">x</kbd></>
                                     : <>Select<kbd aria-hidden="true">s</kbd></>)}
@@ -2192,7 +2396,7 @@ function App() {
                                 onClick={() => setShowThumbnailView(!showThumbnailView)}
                                 disabled={photos.length === 0}
                                 className={`thumbnail-view-button ${showThumbnailView ? 'active' : ''}`}
-                                title={showThumbnailView ? 'Back to the single-photo carousel' : 'Show every photo in this session as a grid'}
+                                title={showThumbnailView ? 'Back to the single-photo carousel' : `Show every photo in this ${place} as a grid`}
                             >
                                 {showThumbnailView ? 'Carousel View' : 'Thumbnail View'}
                             </button>
@@ -2206,20 +2410,22 @@ function App() {
                             </button>
                         </div>
                     </div>
-                    <div className="control-row control-row-session" role="group" aria-label="Session actions">
-                        <span className="control-row-label">This session</span>
+                    <div className="control-row control-row-session" role="group" aria-label={isFolder ? 'Folder actions' : 'Session actions'}>
+                        <span className="control-row-label">This {place}</span>
                         <button
                             onClick={handleSave}
                             disabled={selectedPhotos.size === 0}
                             className="save-button"
-                            title="Move the selected photos into this session’s selected folder, leaving links in their place">
+                            title={`Move the selected photos into this ${place}’s selected folder, leaving links in their place`}>
                             Save {selectedPhotos.size} Selection{selectedPhotos.size === 1 ? '' : 's'}
                         </button>
                         <button
                             onClick={handleExportRaw}
-                            disabled={exportStatus.selected_count === 0 || isExportingRaw}
+                            disabled={exportStatus.selected_count === 0 || isExportingRaw || (isFolder && exportStatus.missing_count === 0)}
                             className="export-raw-button"
-                            title="Put the raw file for each selected photo in selected/raw, from this session if imported, otherwise off the card">
+                            title={isFolder
+                                ? 'Move the raw file beside each selected photo into selected/raw, leaving a link in its place'
+                                : 'Put the raw file for each selected photo in selected/raw, from this session if imported, otherwise off the card'}>
                             {isExportingRaw ? 'Exporting…' : `Export RAW${exportStatus.missing_count > 0 ? ` (${exportStatus.missing_count} missing)` : ''}`}
                         </button>
                         <button

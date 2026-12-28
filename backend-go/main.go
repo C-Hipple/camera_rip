@@ -74,6 +74,21 @@ func isVideoFile(name string) bool {
 	return strings.HasSuffix(strings.ToLower(name), ".mp4")
 }
 
+// isPhotoFile reports whether name is a file the review UI can show: a viewable
+// image, a video or a raw file.
+func isPhotoFile(name string) bool {
+	return isViewableFile(name) || isRawFile(name)
+}
+
+// isViewableFile reports whether a browser can show the file as it is.
+func isViewableFile(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".mp4":
+		return true
+	}
+	return false
+}
+
 func isRawFile(name string) bool {
 	lower := strings.ToLower(name)
 	for _, b := range supportedBrands {
@@ -455,8 +470,12 @@ func rawAlreadyExported(dir, baseName string) bool {
 // from a request) under photoBaseDir and verifies the cleaned result stays
 // within photoBaseDir. It guards every handler that builds a filesystem path
 // from request input against traversal via "..". Returns the cleaned absolute
-// path, or an error if the result would escape photoBaseDir.
+// path, or an error if the result would escape photoBaseDir. A first element
+// that is an opened folder's id resolves inside that folder instead.
 func safePhotoPath(elem ...string) (string, error) {
+	if path, isFolder, err := folderPath(elem...); isFolder {
+		return path, err
+	}
 	base, err := filepath.Abs(photoBaseDir)
 	if err != nil {
 		return "", err
@@ -534,6 +553,7 @@ func main() {
 	host := flag.String("host", "0.0.0.0", "Address to listen on (0.0.0.0 = every interface, so other devices on the network can connect)")
 	port := flag.String("port", "5001", "Port to listen on")
 	mcpStdio := flag.Bool("mcp", false, "Serve the photo editor to an agent over MCP on stdin/stdout instead of starting the web server")
+	folder := flag.String("folder", "", "Review and edit the photos in this folder, wherever it is, without importing them")
 	flag.Parse()
 
 	userHomeDir, err := os.UserHomeDir()
@@ -550,6 +570,18 @@ func main() {
 		log.Fatalf("Failed to create thumbnail cache directory: %v", err)
 	}
 
+	if *folder != "" {
+		path := *folder
+		if !strings.HasPrefix(path, "~") { // which openFolder expands itself
+			if path, err = filepath.Abs(path); err != nil {
+				log.Fatalf("Failed to open folder %s: %v", *folder, err)
+			}
+		}
+		if startFolder, err = openFolder(path); err != nil {
+			log.Fatalf("Failed to open folder: %v", err)
+		}
+	}
+
 	if *mcpStdio {
 		runMCPStdio()
 		return
@@ -561,6 +593,9 @@ func main() {
 	// No CORS wrapper: the agent endpoint is for local MCP clients, not pages.
 	http.HandleFunc("/mcp", mcpHTTPHandler)
 	http.HandleFunc("/api/directories", corsHandler(listDirectoriesHandler))
+	http.HandleFunc("/api/browse-folders", localOnly(browseFoldersHandler))
+	http.HandleFunc("/api/open-folder", localOnly(openFolderHandler))
+	http.HandleFunc("/api/close-folder", localOnly(closeFolderHandler))
 	http.HandleFunc("/api/photos", corsHandler(getPhotosHandler))
 	http.HandleFunc("/api/save", corsHandler(saveSelectedPhotosHandler))
 	http.HandleFunc("/api/import", corsHandler(importFromUSBHandler))
@@ -620,20 +655,38 @@ func corsHandler(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// sessionDirectory is one photo session under photoBaseDir. The counts let the
-// directory selector label a session with how much of it survived review, e.g.
-// "2025-12-11 Holiday Party (12 / 200)", without opening it.
+// sessionDirectory is one photo session under photoBaseDir, or a folder opened
+// from elsewhere. The counts let the directory selector label a session with
+// how much of it survived review, e.g. "2025-12-11 Holiday Party (12 / 200)",
+// without opening it.
 type sessionDirectory struct {
 	Name          string `json:"name"`
 	PhotoCount    int    `json:"photo_count"`
 	SelectedCount int    `json:"selected_count"`
+	// The rest is only set for an opened folder, whose name is an id.
+	Folder  bool   `json:"folder,omitempty"`
+	Label   string `json:"label,omitempty"`
+	Path    string `json:"path,omitempty"`
+	Missing bool   `json:"missing,omitempty"`
+	// Start marks the directory the server was started on with -folder.
+	Start bool `json:"start,omitempty"`
 }
 
 func listDirectoriesHandler(w http.ResponseWriter, r *http.Request) {
-	files, err := ioutil.ReadDir(photoBaseDir)
+	dirs, err := allDirectories()
 	if err != nil {
 		http.Error(w, "Failed to read photo base directory", http.StatusInternalServerError)
 		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(dirs)
+}
+
+// allDirectories lists the sessions, newest first, then the opened folders.
+func allDirectories() ([]sessionDirectory, error) {
+	files, err := ioutil.ReadDir(photoBaseDir)
+	if err != nil {
+		return nil, err
 	}
 
 	dirs := []sessionDirectory{}
@@ -650,9 +703,11 @@ func listDirectoriesHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sort.Slice(dirs, func(i, j int) bool { return dirs[i].Name > dirs[j].Name })
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(dirs)
+	dirs = append(dirs, folderDirectories()...)
+	for i := range dirs {
+		dirs[i].Start = startFolder != "" && dirs[i].Name == startFolder
+	}
+	return dirs, nil
 }
 
 // validDirName reports whether name is usable as a photo session directory
@@ -737,12 +792,11 @@ func listPhotoFiles(dir string) ([]string, error) {
 	photos := []string{}
 	rawFiles := []string{}
 	for _, entry := range entries {
-		if !entry.IsDir() && !strings.HasPrefix(entry.Name(), "._") {
+		if !entry.IsDir() && !strings.HasPrefix(entry.Name(), ".") {
 			if entry.Type()&os.ModeSymlink != 0 && isDanglingLink(filepath.Join(dir, entry.Name())) {
 				continue // its photo was deleted from selected/ by hand
 			}
-			lowerName := strings.ToLower(entry.Name())
-			if strings.HasSuffix(lowerName, ".png") || strings.HasSuffix(lowerName, ".jpg") || strings.HasSuffix(lowerName, ".jpeg") || strings.HasSuffix(lowerName, ".gif") || strings.HasSuffix(lowerName, ".mp4") {
+			if isViewableFile(entry.Name()) {
 				photos = append(photos, entry.Name())
 			} else if isRawFile(entry.Name()) {
 				rawFiles = append(rawFiles, entry.Name())
@@ -807,12 +861,11 @@ func getSelectedPhotosHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	selectedDir, err := safePhotoPath(directory, "selected")
-	if err != nil {
+	if _, err := safePhotoPath(directory); err != nil {
 		http.Error(w, "Invalid directory", http.StatusBadRequest)
 		return
 	}
-	photos, err := listPhotoFiles(selectedDir)
+	photos, err := savedPhotos(directory)
 	if err != nil {
 		// If the directory doesn't exist, it just means no photos have been selected yet.
 		// Return an empty list.
@@ -857,21 +910,35 @@ func saveSelectedPhotosHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	saved, failed := 0, 0
+	saved, failed, reason := 0, 0, ""
+	kept := []string{} // not saved: selected/ has a different file of that name
 	for _, filename := range data.SelectedFiles {
-		if !validPhotoName(filename) {
+		if !validPhotoName(filename) || !isPhotoFile(filename) {
 			log.Printf("Skipping invalid filename: %s", filename)
 			failed++
 			continue
 		}
 		sourcePath := filepath.Join(sourceDir, filename)
 		destinationPath := filepath.Join(destinationDir, filename)
-		if err := moveAndLink(sourcePath, destinationPath); err != nil {
+		if keepsOwnSelected(data.Directory, sourcePath, destinationPath) {
+			if sameContents(sourcePath, destinationPath) {
+				saved++
+			} else {
+				kept = append(kept, filename)
+			}
+			continue
+		}
+		err := ownPhoto(data.Directory, sourcePath)
+		if err == nil {
+			err = moveAndLink(sourcePath, destinationPath)
+		}
+		if err != nil {
 			// The frontend resends everything saved so far, which can include
 			// a photo since deleted from the session but kept in selected/.
 			if _, statErr := os.Stat(destinationPath); statErr != nil || !os.IsNotExist(err) {
 				log.Printf("Failed to move %s to selected: %v", sourcePath, err)
 				failed++
+				reason = failureReason(err)
 				continue
 			}
 		}
@@ -879,14 +946,16 @@ func saveSelectedPhotosHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	if failed > 0 {
 		writeJSONError(w, http.StatusInternalServerError,
-			fmt.Sprintf("Saved %d photos, but %d could not be moved to '%s'", saved, failed, destinationDir))
+			fmt.Sprintf("Saved %d photos, but %d could not be moved to '%s'%s", saved, failed, destinationDir, reason))
 		return
 	}
 
+	message := fmt.Sprintf("Saved %d files to '%s'", saved, destinationDir)
+	if len(kept) > 0 {
+		message += fmt.Sprintf("; %d left alone, because a different file of that name is there already", len(kept))
+	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{
-		"message": fmt.Sprintf("Saved %d files to '%s'", saved, destinationDir),
-	})
+	json.NewEncoder(w).Encode(map[string]interface{}{"message": message, "kept": kept})
 }
 
 func buildImportedFilesSet() map[string]bool {
@@ -969,6 +1038,10 @@ func importFromUSBHandler(w http.ResponseWriter, r *http.Request) {
 	var destinationDir string
 	var isNewBatch bool
 	if data.TargetDirectory != "" {
+		if isFolderID(data.TargetDirectory) {
+			http.Error(w, "Photos cannot be imported into an opened folder", http.StatusBadRequest)
+			return
+		}
 		destinationDir, err = safePhotoPath(data.TargetDirectory)
 		if err != nil {
 			http.Error(w, "Invalid target directory", http.StatusBadRequest)
@@ -1296,6 +1369,10 @@ func importPreviewHandler(w http.ResponseWriter, r *http.Request) {
 	// Determine destination directory for duplicate checking
 	var destinationDir string
 	if data.TargetDirectory != "" {
+		if isFolderID(data.TargetDirectory) {
+			http.Error(w, "Photos cannot be imported into an opened folder", http.StatusBadRequest)
+			return
+		}
 		destinationDir, err = safePhotoPath(data.TargetDirectory)
 		if err != nil {
 			http.Error(w, "Invalid target directory", http.StatusBadRequest)
@@ -1449,16 +1526,20 @@ func exportRawFilesHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Find USB/SD card mount point
-	usbMountPoint := findUSBMountPoint()
-	if usbMountPoint == "" {
-		http.Error(w, "USB device with a camera DCIM directory (e.g. 100CANON, 100OLYMP) not found. Is the SD card connected?", http.StatusNotFound)
-		return
-	}
+	// Find USB/SD card mount point. An opened folder has nothing to do with the
+	// card: only the raw files already beside its photos are exported.
+	usbMountPoint := ""
+	if !isFolderID(data.Directory) {
+		usbMountPoint = findUSBMountPoint()
+		if usbMountPoint == "" {
+			http.Error(w, "USB device with a camera DCIM directory (e.g. 100CANON, 100OLYMP) not found. Is the SD card connected?", http.StatusNotFound)
+			return
+		}
 
-	if len(findCameraDirectories(usbMountPoint)) == 0 {
-		http.Error(w, "Could not find a supported camera DCIM directory on USB device", http.StatusNotFound)
-		return
+		if len(findCameraDirectories(usbMountPoint)) == 0 {
+			http.Error(w, "Could not find a supported camera DCIM directory on USB device", http.StatusNotFound)
+			return
+		}
 	}
 
 	sourceDir, err := safePhotoPath(data.Directory)
@@ -1501,6 +1582,7 @@ func exportRawFilesHandler(w http.ResponseWriter, r *http.Request) {
 	copiedCount := 0
 	skippedCount := 0
 	notFoundCount := 0
+	failedCount, reason := 0, ""
 
 	for _, jpegFile := range jpegFiles {
 		ext := filepath.Ext(jpegFile)
@@ -1512,7 +1594,7 @@ func exportRawFilesHandler(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		found, err := exportRaw(sourceDir, rawDestDir, baseName, usbMountPoint)
+		found, err := exportRaw(data.Directory, sourceDir, rawDestDir, baseName, usbMountPoint)
 		if !found {
 			log.Printf("Raw file not found for %s", baseName)
 			notFoundCount++
@@ -1520,9 +1602,16 @@ func exportRawFilesHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			log.Printf("Failed to export raw file for %s: %v", baseName, err)
+			failedCount++
+			reason = failureReason(err)
 			continue
 		}
 		copiedCount++
+	}
+	if failedCount > 0 {
+		writeJSONError(w, http.StatusInternalServerError,
+			fmt.Sprintf("Exported %d raw files, but %d could not be put in '%s'%s", copiedCount, failedCount, rawDestDir, reason))
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1551,11 +1640,14 @@ func exportRawSingleFileHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Find USB/SD card mount point
-	usbMountPoint := findUSBMountPoint()
-	if usbMountPoint == "" {
-		http.Error(w, "USB device with a camera DCIM directory (e.g. 100CANON, 100OLYMP) not found. Is the SD card connected?", http.StatusNotFound)
-		return
+	// Find USB/SD card mount point, which an opened folder does without
+	usbMountPoint := ""
+	if !isFolderID(data.Directory) {
+		usbMountPoint = findUSBMountPoint()
+		if usbMountPoint == "" {
+			http.Error(w, "USB device with a camera DCIM directory (e.g. 100CANON, 100OLYMP) not found. Is the SD card connected?", http.StatusNotFound)
+			return
+		}
 	}
 
 	sourceDir, err := safePhotoPath(data.Directory)
@@ -1590,14 +1682,14 @@ func exportRawSingleFileHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	found, err := exportRaw(sourceDir, rawDestDir, baseName, usbMountPoint)
+	found, err := exportRaw(data.Directory, sourceDir, rawDestDir, baseName, usbMountPoint)
 	if !found {
 		http.Error(w, "Raw file not found on SD card", http.StatusNotFound)
 		return
 	}
 	if err != nil {
 		log.Printf("Failed to export raw file for %s: %v", baseName, err)
-		http.Error(w, "Failed to export raw file", http.StatusInternalServerError)
+		writeJSONError(w, http.StatusInternalServerError, "Failed to export raw file"+failureReason(err))
 		return
 	}
 
@@ -1655,9 +1747,15 @@ func exportStatusHandler(w http.ResponseWriter, r *http.Request) {
 	missingCount := 0
 	for _, jpegFile := range jpegFiles {
 		base := strings.TrimSuffix(jpegFile, filepath.Ext(jpegFile))
-		if !rawBaseSet[strings.ToLower(base)] {
-			missingCount++
+		if rawBaseSet[strings.ToLower(base)] {
+			continue
 		}
+		// An opened folder's photos only have the raw files beside them, so
+		// one without is not missing anything.
+		if isFolderID(directory) && !rawAlreadyExported(sourceDir, base) {
+			continue
+		}
+		missingCount++
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -2684,14 +2782,18 @@ func deletePhotosHandler(w http.ResponseWriter, r *http.Request) {
 	errorCount := 0
 
 	for _, filename := range data.Files {
-		// Security: ensure filename doesn't contain path traversal
-		if strings.Contains(filename, "..") || strings.Contains(filename, "/") || strings.Contains(filename, "\\") {
+		// Security: only photos can be deleted, and only from this folder
+		if !validPhotoName(filename) || !isPhotoFile(filename) {
 			log.Printf("Skipping invalid filename: %s", filename)
 			errorCount++
 			continue
 		}
 
 		filePath := filepath.Join(targetDir, filename)
+
+		// What is in unedited/ goes with the photo only if it is its original,
+		// which takes the photo to tell.
+		backupErr := checkFolderBackup(data.Directory, filename, filePath, filepath.Join(targetDir, uneditedDirName, filename))
 
 		if err := os.Remove(filePath); err != nil {
 			if os.IsNotExist(err) {
@@ -2712,7 +2814,9 @@ func deletePhotosHandler(w http.ResponseWriter, r *http.Request) {
 
 			// A deleted photo leaves nothing to revert to, so its backup in
 			// unedited/ and its edit record go with it.
-			removeEditArtifacts(data.Directory, filename)
+			if backupErr == nil {
+				removeEditArtifacts(data.Directory, filename)
+			}
 		}
 	}
 
@@ -2883,6 +2987,23 @@ func findUSBMountPoint() string {
 // interleave on the same path and readers can be served a half-written JPEG.
 var thumbnailLocks sync.Map
 
+// thumbnailIsCurrent reports whether a cached thumbnail exists and still shows
+// the photo as it is. A session's photos only change through the app, which
+// drops the thumbnail, but anything may replace one in an opened folder, with an
+// older photo as well as a newer, so there the thumbnail carries its photo's
+// date and the two have to match.
+func thumbnailIsCurrent(directory, photoPath, thumbnailPath string) bool {
+	thumb, err := os.Stat(thumbnailPath)
+	if err != nil {
+		return false
+	}
+	if !isFolderID(directory) {
+		return true
+	}
+	photo, err := os.Stat(photoPath)
+	return err != nil || photo.ModTime().Equal(thumb.ModTime())
+}
+
 func generateThumbnail(directory, filename string) error {
 	if isVideoFile(filename) {
 		return fmt.Errorf("no thumbnail for video clips")
@@ -2895,13 +3016,22 @@ func generateThumbnail(directory, filename string) error {
 	lock.Lock()
 	defer lock.Unlock()
 
+	photoPath, err := safePhotoPath(directory, filename)
+	if err != nil {
+		return err
+	}
+
 	// Check if thumbnail already exists (re-checked under the lock so a
 	// goroutine that waited on a concurrent generation returns immediately)
-	if _, err := os.Stat(thumbnailPath); err == nil {
+	if thumbnailIsCurrent(directory, photoPath, thumbnailPath) {
 		return nil // Already exists
 	}
 
-	img, err := decodePhoto(filepath.Join(photoBaseDir, directory, filename))
+	info, err := os.Stat(photoPath)
+	if err != nil {
+		return err
+	}
+	img, err := decodePhoto(photoPath)
 	if err != nil {
 		return err
 	}
@@ -2926,6 +3056,12 @@ func generateThumbnail(directory, filename string) error {
 	if err := out.Close(); err != nil {
 		os.Remove(out.Name())
 		return err
+	}
+	if isFolderID(directory) {
+		if err := os.Chtimes(out.Name(), info.ModTime(), info.ModTime()); err != nil {
+			os.Remove(out.Name())
+			return err
+		}
 	}
 	return os.Rename(out.Name(), thumbnailPath)
 }
@@ -3003,6 +3139,13 @@ func servePhotoHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid photo path", http.StatusBadRequest)
 		return
 	}
+	// An opened folder can hold anything beside its photos, and this server is
+	// reachable from the network.
+	if !isPhotoFile(filename) {
+		http.Error(w, "Not a photo", http.StatusNotFound)
+		return
+	}
+	revalidate(w, parts[0], photoPath)
 
 	if isRawFile(filename) {
 		jpegData, err := extractEmbeddedJPEG(photoPath)
@@ -3037,14 +3180,22 @@ func serveThumbnailHandler(w http.ResponseWriter, r *http.Request) {
 	thumbnailDir := filepath.Join(thumbnailCacheDir, directory)
 	thumbnailPath := filepath.Join(thumbnailDir, filename)
 
+	photoPath, err := safePhotoPath(directory, filename)
+	if err != nil {
+		http.Error(w, "Invalid thumbnail path", http.StatusBadRequest)
+		return
+	}
+
 	// Generate thumbnail on-demand if it doesn't exist
-	if _, err := os.Stat(thumbnailPath); err != nil {
+	if !thumbnailIsCurrent(directory, photoPath, thumbnailPath) {
 		if err := generateThumbnail(directory, filename); err != nil {
 			http.Error(w, "Failed to generate thumbnail", http.StatusInternalServerError)
 			log.Printf("Error generating thumbnail for %s/%s: %v", directory, filename, err)
 			return
 		}
 	}
+
+	revalidate(w, directory, thumbnailPath)
 
 	// RAW thumbnails are JPEG bytes stored under the raw filename — set content type explicitly.
 	if isRawFile(filename) {

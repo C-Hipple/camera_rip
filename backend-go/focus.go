@@ -415,7 +415,7 @@ func detectBlurHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
-	if !validDirName(data.Directory) {
+	if !validSession(data.Directory) {
 		http.Error(w, "Invalid directory", http.StatusBadRequest)
 		return
 	}

@@ -84,3 +84,29 @@ test('pressing outside closes the list even where the press would not move focus
   expect(input).not.toHaveFocus();
   expect(optionNames()).toEqual([]);
 });
+
+test('opened folders come first under a heading, and go by their label rather than their id', () => {
+  const calendar = { name: '.folder-0123456789ab', label: 'calendar', path: '/home/me/calendar', folder: true, photo_count: 24, selected_count: 3 };
+  const gone = { name: '.folder-ba9876543210', label: 'old picks', path: '/home/me/old picks', folder: true, missing: true, photo_count: 0, selected_count: 0 };
+  const onChange = jest.fn();
+  render(<DirectorySelector directories={[...directories, calendar, gone]} value={calendar.name} onChange={onChange} />);
+  const input = screen.getByRole('combobox');
+  expect(input).toHaveValue('calendar (3 / 24)');
+
+  userEvent.click(input);
+  expect(optionNames().slice(0, 3)).toEqual(['calendar (3 / 24)', 'old picks (not found)', '2025-12-11 Holiday Party (12 / 200)']);
+  expect(screen.getByText('Folders')).toBeInTheDocument();
+  // The arrows follow the order on screen, headings aside
+  fireEvent.keyDown(input, { key: 'ArrowDown' });
+  fireEvent.keyDown(input, { key: 'ArrowDown' });
+  fireEvent.keyDown(input, { key: 'Enter' });
+  expect(onChange).toHaveBeenCalledWith('2025-12-11 Holiday Party');
+
+  userEvent.click(input);
+  userEvent.type(input, '0123');
+  expect(optionNames()).toEqual([]);
+  userEvent.clear(input);
+  userEvent.type(input, 'cal');
+  expect(optionNames()).toEqual(['calendar (3 / 24)']);
+  expect(screen.queryByText('Imported sessions')).not.toBeInTheDocument();
+});

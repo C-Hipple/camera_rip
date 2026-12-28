@@ -73,7 +73,7 @@ type gifRequest struct {
 
 // validate checks the request and returns the frames to read, in order.
 func (req gifRequest) validate() error {
-	if !validDirName(req.Directory) {
+	if !validSession(req.Directory) {
 		return fmt.Errorf("invalid directory")
 	}
 	if len(req.Files) < 2 {
