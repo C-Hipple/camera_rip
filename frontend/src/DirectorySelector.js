@@ -28,6 +28,7 @@ function DirectorySelector({ directories, value, onChange }) {
     const [placement, setPlacement] = useState({ up: false, maxHeight: LIST_MAX_HEIGHT });
     const inputRef = useRef(null);
     const activeRef = useRef(null);
+    const wrapRef = useRef(null);
     const listId = useId();
 
     const current = directories.find(dir => dir.name === value);
@@ -39,6 +40,17 @@ function DirectorySelector({ directories, value, onChange }) {
     useEffect(() => {
         if (isOpen) activeRef.current?.scrollIntoView?.({ block: 'nearest' });
     }, [isOpen, active, query]);
+
+    // A press on a zoomed photo or the editor's preview prevents the default that
+    // would have blurred the field, so an outside press blurs it here.
+    useEffect(() => {
+        if (!isOpen) return undefined;
+        const handlePress = (e) => {
+            if (!wrapRef.current?.contains(e.target)) inputRef.current?.blur();
+        };
+        document.addEventListener('pointerdown', handlePress, true);
+        return () => document.removeEventListener('pointerdown', handlePress, true);
+    }, [isOpen]);
 
     const open = () => {
         setQuery('');
@@ -82,7 +94,7 @@ function DirectorySelector({ directories, value, onChange }) {
     };
 
     return (
-        <div className="directory-selector-wrap">
+        <div className="directory-selector-wrap" ref={wrapRef}>
             <input
                 ref={inputRef}
                 type="text"

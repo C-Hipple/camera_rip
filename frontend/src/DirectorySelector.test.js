@@ -72,3 +72,15 @@ test('Escape stays in the dropdown, so an open editor does not close with it', (
     window.removeEventListener('keydown', onWindowKey);
   }
 });
+
+test('pressing outside closes the list even where the press would not move focus', () => {
+  const { input } = setup();
+  // userEvent's click focuses for real, so focus is there to be given up.
+  userEvent.click(input);
+  // A zoomed photo prevents its mousedown default, so no blur comes from it.
+  fireEvent.pointerDown(screen.getAllByRole('option')[0]);
+  expect(input).toHaveFocus();
+  fireEvent.pointerDown(document.body);
+  expect(input).not.toHaveFocus();
+  expect(optionNames()).toEqual([]);
+});
