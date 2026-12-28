@@ -151,7 +151,7 @@ func TestFolderPathsStayOnThePhotos(t *testing.T) {
 			t.Errorf("safePhotoPath(%v) = %q, %v, want %q", elem, got, err, want)
 		}
 	}
-	for _, elem := range [][]string{{id, "private", "b.jpg"}, {id + "/private/b.jpg"}, {id, ".hidden.jpg"}, {id, "../../x"}, {".folder-000000000000"}, {id, "selected", "raw", "a.CR3"}} {
+	for _, elem := range [][]string{{id, "private", "b.jpg"}, {id + "/private/b.jpg"}, {id, ".hidden.jpg"}, {id, "../../x"}, {id + "/private"}, {id + "/"}, {"./" + id}, {id + "/", "a.jpg"}, {".folder-000000000000"}, {id, "selected", "raw", "a.CR3"}} {
 		if got, err := safePhotoPath(elem...); err == nil && !strings.HasPrefix(got, photoBaseDir) {
 			t.Errorf("safePhotoPath(%v) = %q, want an error", elem, got)
 		}
@@ -170,6 +170,19 @@ func TestFolderPathsStayOnThePhotos(t *testing.T) {
 			t.Errorf("%s was served", path)
 		}
 	}
+
+	// Nor can a directory that is more than the id, where the handlers join the
+	// file name on themselves.
+	for _, directory := range []string{id + "/private", id + "/", id + "/selected/../private"} {
+		body := map[string]interface{}{"directory": directory, "files": []string{"a.jpg", "b.jpg"}, "selected_files": []string{"a.jpg", "b.jpg"}}
+		for name, h := range map[string]http.HandlerFunc{"delete": deletePhotosHandler, "save": saveSelectedPhotosHandler} {
+			if w := postBody(t, h, body); w.Code != http.StatusBadRequest {
+				t.Errorf("%s in %q returned %d, want 400", name, directory, w.Code)
+			}
+		}
+	}
+	readBytes(t, filepath.Join(dir, "private", "b.jpg"))
+	readBytes(t, filepath.Join(dir, "a.jpg"))
 
 	// Nor can the delete endpoint take anything but photos.
 	postBody(t, deletePhotosHandler, map[string]interface{}{"directory": id, "files": []string{"secret.txt", ".hidden.jpg"}})
@@ -461,17 +474,76 @@ func TestThumbnailFollowsAPhotoRewrittenElsewhere(t *testing.T) {
 	thumb := filepath.Join(thumbnailCacheDir, id, "a.png")
 	before := readBytes(t, thumb)
 	photo := filepath.Join(dir, "a.png")
-	if err := os.WriteFile(photo, pngBytes(t, color.White), 0644); err != nil {
+	get := func(etag string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", "/thumbnail/"+id+"/a.png", nil)
+		r.Header.Set("If-None-Match", etag)
+		w := httptest.NewRecorder()
+		serveThumbnailHandler(w, r)
+		return w
+	}
+	// A file manager keeps the date of what it copies, so the replacement can
+	// be the older file.
+	etag := ""
+	for _, age := range []time.Duration{-time.Minute, time.Hour} {
+		c := color.White
+		if age > 0 {
+			c = color.Gray16{0x7fff}
+		}
+		if err := os.WriteFile(photo, pngBytes(t, c), 0644); err != nil {
+			t.Fatal(err)
+		}
+		date := time.Now().Add(-age)
+		if err := os.Chtimes(photo, date, date); err != nil {
+			t.Fatal(err)
+		}
+		w := get(etag)
+		if w.Code != http.StatusOK || bytes.Equal(w.Body.Bytes(), before) {
+			t.Errorf("the old thumbnail was served (%d)", w.Code)
+		}
+		before, etag = w.Body.Bytes(), w.Header().Get("ETag")
+		if w.Header().Get("Cache-Control") != "no-cache" {
+			t.Error("the browser may keep showing its own copy")
+		}
+	}
+	if w := get(etag); w.Code != http.StatusNotModified {
+		t.Errorf("an unchanged thumbnail returned %d, want 304", w.Code)
+	}
+}
+
+// In a folder an unrecorded backup is taken for the user's own file, so an edit
+// that fails must not leave one.
+func TestAFailedEditLeavesTheFolderAsItWas(t *testing.T) {
+	good := pngBytes(t, color.RGBA{60, 60, 60, 255})
+	id, dir := withTestFolder(t, map[string][]byte{"broken.png": good[:len(good)/2], "good.png": good})
+	noBackups := func() {
+		t.Helper()
+		if _, err := os.Stat(filepath.Join(dir, uneditedDirName)); !os.IsNotExist(err) {
+			t.Error("a backup was left behind")
+		}
+	}
+
+	if _, _, err := applyPhotoEdit(id, "broken.png", photoEdit{Exposure: 1}); err == nil {
+		t.Fatal("a broken photo was edited")
+	}
+	noBackups()
+
+	// A folder where the record should go stops it from being written.
+	record := filepath.Join(dir, editsFileName)
+	if err := os.MkdirAll(filepath.Join(record, "x"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	later := time.Now().Add(time.Minute)
-	if err := os.Chtimes(photo, later, later); err != nil {
+	if _, _, err := applyPhotoEdit(id, "good.png", photoEdit{Exposure: 1}); err == nil {
+		t.Error("the edit was reported saved without its record")
+	}
+	noBackups()
+	if !bytes.Equal(readBytes(t, filepath.Join(dir, "good.png")), good) {
+		t.Error("the photo was rewritten with no way back")
+	}
+	if err := os.RemoveAll(record); err != nil {
 		t.Fatal(err)
 	}
-	w := httptest.NewRecorder()
-	serveThumbnailHandler(w, httptest.NewRequest("GET", "/thumbnail/"+id+"/a.png", nil))
-	if w.Code != http.StatusOK || bytes.Equal(w.Body.Bytes(), before) {
-		t.Errorf("the old thumbnail was served (%d)", w.Code)
+	if _, _, err := applyPhotoEdit(id, "good.png", photoEdit{Exposure: 1}); err != nil {
+		t.Errorf("the edit still fails once the record can be written: %v", err)
 	}
 }
 

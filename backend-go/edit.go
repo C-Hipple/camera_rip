@@ -728,7 +728,7 @@ func writeEdits(directory string, edits map[string]photoEdit) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0644)
+	return writeFileAtomic(path, data)
 }
 
 // backedUpOriginals lists the photos in a session that have a backup in
@@ -988,50 +988,85 @@ func applyPhotoEdit(directory, photo string, edit photoEdit) (saved photoEdit, r
 		return photoEdit{}, false, failEdit(http.StatusInternalServerError, "Failed to copy the photo into the folder")
 	}
 
-	if _, err := os.Stat(originalPath); os.IsNotExist(err) {
-		if _, err := os.Stat(photoPath); err != nil {
+	// Rendered before anything is written, so a photo that cannot be is left as
+	// it was, with no backup made for it.
+	firstEdit := false
+	original, err := os.ReadFile(originalPath)
+	if os.IsNotExist(err) {
+		firstEdit = true
+		if original, err = os.ReadFile(photoPath); os.IsNotExist(err) {
 			return photoEdit{}, false, failEdit(http.StatusNotFound, "Photo not found")
 		}
-		if err := os.MkdirAll(filepath.Dir(originalPath), 0755); err != nil {
-			return photoEdit{}, false, failEdit(http.StatusInternalServerError, "Failed to create backup directory")
-		}
-		if err := copyFile(photoPath, originalPath); err != nil {
-			log.Printf("Failed to back up original %s: %v", photoPath, err)
-			return photoEdit{}, false, failEdit(http.StatusInternalServerError, "Failed to back up the original photo")
-		}
 	}
-
-	original, err := os.ReadFile(originalPath)
 	if err != nil {
 		return photoEdit{}, false, failEdit(http.StatusInternalServerError, "Failed to read the original photo")
 	}
-
 	rendered, err := renderEdit(original, edit)
 	if err != nil {
 		log.Printf("Failed to render edit for %s/%s: %v", directory, photo, err)
 		return photoEdit{}, false, failEdit(http.StatusInternalServerError, "Failed to apply the edit")
 	}
-	if err := writeFileAtomic(photoPath, rendered); err != nil {
-		log.Printf("Failed to write edited photo %s: %v", photoPath, err)
-		return photoEdit{}, false, failEdit(http.StatusInternalServerError, "Failed to save the edited photo")
+
+	if firstEdit {
+		if err := os.MkdirAll(filepath.Dir(originalPath), 0755); err != nil {
+			return photoEdit{}, false, failEdit(http.StatusInternalServerError, "Failed to create backup directory")
+		}
+		if err := writeFileAtomic(originalPath, original); err != nil {
+			log.Printf("Failed to back up original %s: %v", photoPath, err)
+			return photoEdit{}, false, failEdit(http.StatusInternalServerError, "Failed to back up the original photo")
+		}
 	}
-	linkSelectedCopy(directory, photo)
-	dropThumbnail(directory, photo)
 
 	edit.EditedAt = time.Now().Format(time.RFC3339)
 	edit.Rendered = ""
 	if isFolderID(directory) {
 		edit.Rendered = contentSum(rendered)
 	}
-	editsMu.Lock()
-	edits := readEdits(directory)
-	edits[photo] = edit
-	err = writeEdits(directory, edits)
-	editsMu.Unlock()
+	// The record goes first: in an opened folder it is what makes the backup the
+	// app's, so the photo is only rewritten once it is down. undo takes back what
+	// has been written so far.
+	previous, err := recordEdit(directory, photo, &edit)
+	undo := func() {
+		if _, err := recordEdit(directory, photo, previous); err != nil {
+			log.Printf("Failed to restore the edit record for %s/%s: %v", directory, photo, err)
+		}
+		if firstEdit {
+			os.Remove(originalPath)
+			os.Remove(filepath.Dir(originalPath)) // only if that emptied it
+		}
+	}
 	if err != nil {
 		log.Printf("Failed to record edit for %s/%s: %v", directory, photo, err)
+		if isFolderID(directory) {
+			undo()
+			return photoEdit{}, false, failEdit(http.StatusInternalServerError, "Failed to record the edit, so the photo was left as it was")
+		}
 	}
+	if err := writeFileAtomic(photoPath, rendered); err != nil {
+		log.Printf("Failed to write edited photo %s: %v", photoPath, err)
+		undo()
+		return photoEdit{}, false, failEdit(http.StatusInternalServerError, "Failed to save the edited photo")
+	}
+	linkSelectedCopy(directory, photo)
+	dropThumbnail(directory, photo)
 	return edit, false, nil
+}
+
+// recordEdit puts a photo's settings in its session's sidecar, or takes them out
+// when edit is nil, and returns what was there before.
+func recordEdit(directory, photo string, edit *photoEdit) (previous *photoEdit, err error) {
+	editsMu.Lock()
+	defer editsMu.Unlock()
+	edits := readEdits(directory)
+	if e, ok := edits[photo]; ok {
+		previous = &e
+	}
+	if edit != nil {
+		edits[photo] = *edit
+	} else {
+		delete(edits, photo)
+	}
+	return previous, writeEdits(directory, edits)
 }
 
 // editPhotoHandler renders an edit over the pristine original, backing that

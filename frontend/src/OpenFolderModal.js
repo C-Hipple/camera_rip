@@ -33,8 +33,13 @@ function OpenFolderModal({ isOpen, onClose, onOpen, isBusy, error }) {
 
     // Reopening carries on from the folder last looked at.
     const lastPathRef = useRef('');
+    // The folder clicked is gone from the new listing, and the focus with it.
+    // Keep it in the dialog, or Escape and the review shortcuts go to the page.
+    const listRef = useRef(null);
     useEffect(() => {
-        if (listing) lastPathRef.current = listing.path;
+        if (!listing) return;
+        lastPathRef.current = listing.path;
+        if (listRef.current && document.activeElement === document.body) listRef.current.focus();
     }, [listing]);
     useEffect(() => {
         if (isOpen) browse(lastPathRef.current);
@@ -76,7 +81,7 @@ function OpenFolderModal({ isOpen, onClose, onOpen, isBusy, error }) {
                 />
                 {message && <p className="open-folder-error" role="alert">{message}</p>}
                 {listing && (
-                    <ul className="open-folder-list" aria-label="Folders">
+                    <ul className="open-folder-list" ref={listRef} tabIndex={-1} aria-label="Folders">
                         {listing.parent && (
                             <li><button type="button" onClick={() => browse(listing.parent)}>↑ Up one folder</button></li>
                         )}

@@ -1035,6 +1035,11 @@ test('Open Folder browses to a folder and reviews it with the import controls ou
   fireEvent.click(screen.getByRole('button', { name: 'Open Folder…' }));
   fireEvent.click(await screen.findByRole('button', { name: 'calendar' }));
   expect(await screen.findByText('2 photos in this folder')).toBeInTheDocument();
+  // The folder clicked is gone, but the focus stays in the dialog, and the
+  // review shortcuts don't reach the photo behind it either way
+  expect(screen.getByRole('dialog', { name: 'Open Folder' })).toContainElement(document.activeElement);
+  fireEvent.keyDown(window, { key: 'd' });
+  expect(screen.getByRole('option', { name: 'Marked for Deletion (0)' })).toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: 'Open This Folder' }));
 
   const option = await screen.findByRole('option', { name: 'calendar (0 / 2)' });

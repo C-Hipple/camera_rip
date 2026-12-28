@@ -93,6 +93,12 @@ func folderPath(elem ...string) (path string, isFolder bool, err error) {
 	if !isFolderID(parts[0]) {
 		return "", false, nil
 	}
+	// Handlers join file names onto a resolved directory themselves, and check
+	// the directory they were given with isFolderID(), so it has to be the id
+	// and nothing more: not a subfolder, nor another spelling of the id.
+	if elem[0] != parts[0] {
+		return "", true, fmt.Errorf("not an opened folder")
+	}
 	root := ""
 	for _, f := range readFolders() {
 		if f.ID == parts[0] {
@@ -363,6 +369,20 @@ func checkFolderBackup(directory, photo, photoPath, originalPath string) error {
 func contentSum(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+// revalidate has the browser ask for an opened folder's file again each time it
+// is shown, rather than guess how long its copy is good for: from the date of a
+// photo taken last year that guess is weeks, edits and replacements included.
+// The tag tells a replacement by an older photo apart, which a date alone cannot.
+func revalidate(w http.ResponseWriter, directory, path string) {
+	if !isFolderID(directory) {
+		return
+	}
+	w.Header().Set("Cache-Control", "no-cache")
+	if info, err := os.Stat(path); err == nil {
+		w.Header().Set("ETag", fmt.Sprintf(`"%x-%x"`, info.ModTime().UnixNano(), info.Size()))
+	}
 }
 
 // localOnly guards the endpoints that take any path on this machine. The web UI

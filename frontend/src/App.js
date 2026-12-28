@@ -1402,6 +1402,8 @@ function App() {
             if (editPhoto) return;
             // ...and so does the GIF maker (it handles Escape).
             if (showGifModal) return;
+            // ...and the folder picker, whose clicks can leave the focus here.
+            if (showOpenFolder) return;
             if (filteredPhotos.length === 0) return;
             const currentPhotoName = filteredPhotos[currentIndex];
 
@@ -1461,7 +1463,7 @@ function App() {
         return () => {
             window.removeEventListener('keydown', handleKeyDown);
         };
-    }, [currentIndex, filteredPhotos, handleSelection, handleDeletion, toggleSceneOthers, toggleWholeScene, toggleGifFrame, toggleSceneGif, navigate, pinnedPhoto, deletedPhotos, isFullscreen, editPhoto, showGifModal, edits, compareOriginal, openEditor]);
+    }, [currentIndex, filteredPhotos, handleSelection, handleDeletion, toggleSceneOthers, toggleWholeScene, toggleGifFrame, toggleSceneGif, navigate, pinnedPhoto, deletedPhotos, isFullscreen, editPhoto, showGifModal, showOpenFolder, edits, compareOriginal, openEditor]);
 
     const currentPhotoName = filteredPhotos.length > 0 && currentIndex < filteredPhotos.length
         ? filteredPhotos[currentIndex]

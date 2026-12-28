@@ -2968,14 +2968,19 @@ var thumbnailLocks sync.Map
 
 // thumbnailIsCurrent reports whether a cached thumbnail exists and still shows
 // the photo as it is. A session's photos only change through the app, which
-// drops the thumbnail, but anything may rewrite one in an opened folder.
-func thumbnailIsCurrent(photoPath, thumbnailPath string) bool {
+// drops the thumbnail, but anything may replace one in an opened folder, with an
+// older photo as well as a newer, so there the thumbnail carries its photo's
+// date and the two have to match.
+func thumbnailIsCurrent(directory, photoPath, thumbnailPath string) bool {
 	thumb, err := os.Stat(thumbnailPath)
 	if err != nil {
 		return false
 	}
+	if !isFolderID(directory) {
+		return true
+	}
 	photo, err := os.Stat(photoPath)
-	return err != nil || !photo.ModTime().After(thumb.ModTime())
+	return err != nil || photo.ModTime().Equal(thumb.ModTime())
 }
 
 func generateThumbnail(directory, filename string) error {
@@ -2997,10 +3002,14 @@ func generateThumbnail(directory, filename string) error {
 
 	// Check if thumbnail already exists (re-checked under the lock so a
 	// goroutine that waited on a concurrent generation returns immediately)
-	if thumbnailIsCurrent(photoPath, thumbnailPath) {
+	if thumbnailIsCurrent(directory, photoPath, thumbnailPath) {
 		return nil // Already exists
 	}
 
+	info, err := os.Stat(photoPath)
+	if err != nil {
+		return err
+	}
 	img, err := decodePhoto(photoPath)
 	if err != nil {
 		return err
@@ -3026,6 +3035,12 @@ func generateThumbnail(directory, filename string) error {
 	if err := out.Close(); err != nil {
 		os.Remove(out.Name())
 		return err
+	}
+	if isFolderID(directory) {
+		if err := os.Chtimes(out.Name(), info.ModTime(), info.ModTime()); err != nil {
+			os.Remove(out.Name())
+			return err
+		}
 	}
 	return os.Rename(out.Name(), thumbnailPath)
 }
@@ -3109,6 +3124,7 @@ func servePhotoHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Not a photo", http.StatusNotFound)
 		return
 	}
+	revalidate(w, parts[0], photoPath)
 
 	if isRawFile(filename) {
 		jpegData, err := extractEmbeddedJPEG(photoPath)
@@ -3150,13 +3166,15 @@ func serveThumbnailHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Generate thumbnail on-demand if it doesn't exist
-	if !thumbnailIsCurrent(photoPath, thumbnailPath) {
+	if !thumbnailIsCurrent(directory, photoPath, thumbnailPath) {
 		if err := generateThumbnail(directory, filename); err != nil {
 			http.Error(w, "Failed to generate thumbnail", http.StatusInternalServerError)
 			log.Printf("Error generating thumbnail for %s/%s: %v", directory, filename, err)
 			return
 		}
 	}
+
+	revalidate(w, directory, thumbnailPath)
 
 	// RAW thumbnails are JPEG bytes stored under the raw filename — set content type explicitly.
 	if isRawFile(filename) {
