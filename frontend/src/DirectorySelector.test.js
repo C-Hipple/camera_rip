@@ -58,3 +58,17 @@ test('no match says so, Enter does nothing, and Escape puts the open folder back
   expect(onChange).not.toHaveBeenCalled();
   expect(input).toHaveValue('2025-12-11 Holiday Party (12 / 200)');
 });
+
+test('Escape stays in the dropdown, so an open editor does not close with it', () => {
+  const onWindowKey = jest.fn();
+  window.addEventListener('keydown', onWindowKey);
+  try {
+    const { input } = setup();
+    userEvent.click(input);
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(optionNames()).toEqual([]);
+    expect(onWindowKey).not.toHaveBeenCalled();
+  } finally {
+    window.removeEventListener('keydown', onWindowKey);
+  }
+});

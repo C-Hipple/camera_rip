@@ -64,6 +64,9 @@ function DirectorySelector({ directories, value, onChange }) {
     };
 
     const handleKeyDown = (e) => {
+        // The editor closes on any Escape that reaches the window, which would
+        // throw away its unsaved adjustments.
+        if (e.key === 'Escape') e.stopPropagation();
         if (e.nativeEvent.isComposing) return;
         if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
             e.preventDefault();
