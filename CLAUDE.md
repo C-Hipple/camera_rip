@@ -50,6 +50,7 @@ cd frontend && npx react-scripts test --watchAll=false  # Frontend tests
 **Supporting frontend files:**
 - `frontend/src/PhotoViewer.js` — Image display with zoom/pan
 - `frontend/src/ConfirmModal.js` — Reusable confirmation dialog
+- `frontend/src/DirectorySelector.js` — The session dropdown: a combobox that filters the imported folders by name as you type (every word must match, in any order), picked with the mouse or arrows and Enter; opened folders are listed first under their own heading, and shown and searched by `label`, since their `name` is an id; closing it blurs the field so the review shortcuts work again
 - `frontend/src/RenameModal.js` — Single-field prompt for renaming a session folder
 - `frontend/src/OpenFolderModal.js` — The folder picker: a path field and a click-through listing of folders from `/api/browse-folders`, since a browser's own picker never gives out a path
 - `frontend/src/GalleryUploadModal.js` — Title/hashtag form and album dropdown shown before a gallery upload; for a video, also the size picker (the clip against the gallery's limit, and the smaller copies on offer), the poster frame preview, and the progress bar and cancel button

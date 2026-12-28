@@ -117,7 +117,7 @@ The frontend is embedded directly into the Go binary using Go's `embed` package.
 
 ### 2. Review and Select Photos
 
-1. Use the directory dropdown to select an import session
+1. Use the directory dropdown to select an import session; type in it to filter the folders by name
 2. Navigate through photos using:
    - **Arrow keys** (← →) or **j/k** keys
    - Thumbnail carousel (click to jump to a photo)

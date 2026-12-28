@@ -5,6 +5,7 @@ import './App.css';
 import PhotoViewer from './PhotoViewer';
 import ConfirmModal from './ConfirmModal';
 import RenameModal from './RenameModal';
+import DirectorySelector from './DirectorySelector';
 import OpenFolderModal from './OpenFolderModal';
 import GalleryUploadModal from './GalleryUploadModal';
 import { captureVideoFrame, findViewerVideo } from './videoFrame';
@@ -108,13 +109,6 @@ const prunePendingSelections = (directories) => {
         stale.forEach(key => localStorage.removeItem(key));
     } catch (e) { /* best-effort */ }
 };
-
-// Sessions read "2025-12-11 Holiday Party (12 / 200)" in the selector: how many
-// of the folder's photos made it into its selected/ folder, so an old import's
-// yield is visible without opening it.
-// An opened folder's name is an id, so it goes by its label.
-const formatDirectoryLabel = (dir) =>
-    `${dir.label || dir.name} (${dir.missing ? 'not found' : `${dir.selected_count} / ${dir.photo_count}`})`;
 
 // Work in an opened folder can go on for days, so a reload comes back to it
 // rather than to the newest session. Best-effort like the stash above.
@@ -1585,10 +1579,6 @@ function App() {
         }
     }, [compareOriginal, isEdited, currentPhotoName]);
 
-    const [folderOptions, sessionOptions] = [true, false].map(folder => directories
-        .filter(dir => Boolean(dir.folder) === folder)
-        .map(dir => <option key={dir.name} value={dir.name} title={dir.path}>{formatDirectoryLabel(dir)}</option>));
-
     // Fetch EXIF camera settings (shutter speed, aperture, ISO, focal length)
     // for the photo on display. The cancelled flag drops stale responses when
     // navigating quickly between photos.
@@ -2025,16 +2015,11 @@ function App() {
 
                 <div className="sidebar-controls">
                     {directories.length > 0 && (
-                        <select
+                        <DirectorySelector
+                            directories={directories}
                             value={currentDirectory}
-                            onChange={e => switchDirectory(e.target.value)}
-                            className="directory-selector"
-                        >
-                            {folderOptions.length > 0 ? (<>
-                                <optgroup label="Folders">{folderOptions}</optgroup>
-                                <optgroup label="Imported sessions">{sessionOptions}</optgroup>
-                            </>) : sessionOptions}
-                        </select>
+                            onChange={switchDirectory}
+                        />
                     )}
                     <button
                         onClick={() => { setOpenFolderError(''); setShowOpenFolder(true); }}

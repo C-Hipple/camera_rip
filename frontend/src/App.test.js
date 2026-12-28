@@ -510,7 +510,10 @@ test('directory selector labels each session with selected / total counts', asyn
     ],
   });
   render(<App />);
-  expect(await screen.findByRole('option', { name: '2025-12-11 Holiday Party (12 / 200)' })).toBeInTheDocument();
+  const selector = await screen.findByRole('combobox', { name: 'Imported folder' });
+  expect(selector).toHaveValue('2025-12-11 Holiday Party (12 / 200)');
+  fireEvent.focus(selector);
+  expect(screen.getByRole('option', { name: '2025-12-11 Holiday Party (12 / 200)' })).toBeInTheDocument();
   expect(screen.getByRole('option', { name: '2025-11-02 Hike (0 / 40)' })).toBeInTheDocument();
   // The first session is the one opened, and its photos were requested by name.
   expect(global.fetch).toHaveBeenCalledWith(expect.stringContaining('/api/photos?directory=2025-12-11%20Holiday%20Party'));
@@ -999,6 +1002,9 @@ test('deleting every photo in a session moves on once the backend removes its fo
   fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
 
   await waitFor(() => expect(global.fetch.mock.calls.some(([url]) => String(url).includes('/api/photos?directory=session-2'))).toBe(true));
+  const selector = screen.getByRole('combobox', { name: 'Imported folder' });
+  expect(selector).toHaveValue('session-2 (0 / 3)');
+  fireEvent.focus(selector);
   expect(screen.queryByRole('option', { name: /session-1/ })).not.toBeInTheDocument();
 });
 
@@ -1008,6 +1014,7 @@ const CALENDAR = { name: '.folder-0123456789ab', photo_count: 2, selected_count:
 // mockApi plus the endpoints that open and close folders.
 const mockFolders = ({ directories, photos = ['jan.jpg', 'feb.jpg'], saved = [] }) => {
   mockApi({ photos, saved, directories });
+  let closed = false;
   const baseFetch = global.fetch;
   const reply = (data, ok = true) => Promise.resolve({ ok, json: () => Promise.resolve(data) });
   global.fetch = jest.fn((url, options) => {
@@ -1023,7 +1030,12 @@ const mockFolders = ({ directories, photos = ['jan.jpg', 'feb.jpg'], saved = [] 
         ? reply({ directory: CALENDAR.name, directories: [HIKE, CALENDAR] })
         : reply({ error: 'there is no folder at /nope' }, false);
     }
-    if (path.includes('/api/close-folder')) return reply({ directory: '', directories: [HIKE] });
+    if (path.includes('/api/close-folder')) {
+      closed = true;
+      return reply({ directory: '', directories: [HIKE] });
+    }
+    // The list is read again after closing, and no longer has the folder
+    if (closed && path.includes('/api/directories')) return reply([HIKE]);
     return baseFetch(url, options);
   });
 };
@@ -1042,8 +1054,7 @@ test('Open Folder browses to a folder and reviews it with the import controls ou
   expect(screen.getByRole('option', { name: 'Marked for Deletion (0)' })).toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: 'Open This Folder' }));
 
-  const option = await screen.findByRole('option', { name: 'calendar (0 / 2)' });
-  expect(option.selected).toBe(true);
+  await waitFor(() => expect(screen.getByRole('combobox', { name: 'Imported folder' })).toHaveValue('calendar (0 / 2)'));
   expect(screen.queryByRole('dialog', { name: 'Open Folder' })).not.toBeInTheDocument();
   expect(postedTo('/api/open-folder')).toEqual({ path: '/home/me/calendar' });
   expect(global.fetch).toHaveBeenCalledWith(expect.stringContaining('/api/photos?directory=.folder-0123456789ab'));
@@ -1074,12 +1085,15 @@ test('a reload comes back to the folder being worked in, and closing it returns 
   localStorage.setItem('camera-rip.last-folder', CALENDAR.name);
   mockFolders({ directories: [HIKE, CALENDAR] });
   render(<App />);
-  expect((await screen.findByRole('option', { name: 'calendar (0 / 2)' })).selected).toBe(true);
+  const selector = await screen.findByRole('combobox', { name: 'Imported folder' });
+  expect(selector).toHaveValue('calendar (0 / 2)');
   expect(screen.getByText('/home/me/calendar')).toBeInTheDocument();
 
   fireEvent.click(screen.getByRole('button', { name: 'Close Folder' }));
   expect(await screen.findByRole('button', { name: 'Import' })).toBeInTheDocument();
   expect(postedTo('/api/close-folder')).toEqual({ directory: CALENDAR.name });
+  fireEvent.focus(selector);
+  expect(screen.getByRole('option', { name: /Hike/ })).toBeInTheDocument();
   expect(screen.queryByRole('option', { name: /calendar/ })).not.toBeInTheDocument();
   await waitFor(() => expect(localStorage.getItem('camera-rip.last-folder')).toBeNull());
 });
